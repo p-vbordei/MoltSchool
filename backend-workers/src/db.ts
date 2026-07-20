@@ -1,0 +1,143 @@
+// Neon DB client + row mappers.
+//
+// `getSql` wraps the Neon serverless driver's tagged-template query function —
+// no connection pool (Workers are stateless per-request; the HTTP-based Neon
+// driver is designed for exactly this). Row mappers translate the snake_case
+// columns from `backend/src/kindred/models/*.py` into the camelCase shapes
+// used across this codebase (e.g. `librarian.ts`'s `ArtifactRow`).
+//
+// BYTEA/TIMESTAMPTZ: we can't verify the Neon driver's exact runtime return
+// type without a live DB (see TEST_DATABASE_URL-gated test below), so `bytea`
+// and `ts` normalize defensively from either plausible form.
+
+import { neon } from "@neondatabase/serverless";
+
+export function getSql(env: { DATABASE_URL: string }) {
+  return neon(env.DATABASE_URL);
+}
+
+/** Normalize a BYTEA value to Uint8Array. Accepts Uint8Array/Buffer, or a
+ * Postgres hex-escape string like "\x0304ab". */
+export function bytea(v: unknown): Uint8Array {
+  if (v instanceof Uint8Array) return v;
+  if (typeof v === "string") {
+    const hex = v.startsWith("\\x") ? v.slice(2) : v;
+    const out = new Uint8Array(hex.length / 2);
+    for (let i = 0; i < out.length; i++) {
+      out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+    }
+    return out;
+  }
+  throw new Error(`bytea: unsupported value type ${typeof v}`);
+}
+
+/** Normalize a TIMESTAMPTZ value to an ISO-8601 string. Accepts a JS Date or
+ * an ISO/parseable date string. */
+export function ts(v: unknown): string {
+  if (v instanceof Date) return v.toISOString();
+  if (typeof v === "string") return new Date(v).toISOString();
+  throw new Error(`ts: unsupported value type ${typeof v}`);
+}
+
+/** Parse a JSON column defensively: pass through if already parsed, JSON.parse if a string sneaks in. */
+function jsonColumn<T>(v: unknown): T {
+  return typeof v === "string" ? (JSON.parse(v) as T) : (v as T);
+}
+
+export interface UserRow {
+  id: string;
+  email: string;
+  displayName: string;
+  pubkey: Uint8Array;
+}
+
+export function rowToUser(r: any): UserRow {
+  return {
+    id: r.id,
+    email: r.email,
+    displayName: r.display_name,
+    pubkey: bytea(r.pubkey),
+  };
+}
+
+export interface AgentRow {
+  id: string;
+  ownerId: string;
+  pubkey: Uint8Array;
+  displayName: string;
+  attestationSig: Uint8Array;
+  attestationScope: string;
+  attestationExpiresAt: string;
+}
+
+export function rowToAgent(r: any): AgentRow {
+  return {
+    id: r.id,
+    ownerId: r.owner_id,
+    pubkey: bytea(r.pubkey),
+    displayName: r.display_name,
+    attestationSig: bytea(r.attestation_sig),
+    // attestation_scope is a JSON-encoded TEXT column — kept as the raw
+    // string; the policy layer parses it later.
+    attestationScope: r.attestation_scope,
+    attestationExpiresAt: ts(r.attestation_expires_at),
+  };
+}
+
+export interface KindredRow {
+  id: string;
+  slug: string;
+  displayName: string;
+  description: string;
+  createdBy: string;
+  blessThreshold: number;
+  isPublic: boolean;
+}
+
+export function rowToKindred(r: any): KindredRow {
+  return {
+    id: r.id,
+    slug: r.slug,
+    displayName: r.display_name,
+    description: r.description,
+    createdBy: r.created_by,
+    blessThreshold: r.bless_threshold,
+    isPublic: r.is_public,
+  };
+}
+
+export interface ArtifactRow {
+  id: string;
+  contentId: string;
+  kindredId: string;
+  type: string;
+  logicalName: string;
+  authorPubkey: Uint8Array;
+  authorSig: Uint8Array;
+  validFrom: string;
+  validUntil: string;
+  tags: string[];
+  outcomeUses: number;
+  outcomeSuccesses: number;
+  supersededBy: string | null;
+  embedding: number[] | null;
+}
+
+export function rowToArtifact(r: any): ArtifactRow {
+  return {
+    id: r.id,
+    contentId: r.content_id,
+    kindredId: r.kindred_id,
+    type: r.type,
+    logicalName: r.logical_name,
+    authorPubkey: bytea(r.author_pubkey),
+    authorSig: bytea(r.author_sig),
+    validFrom: ts(r.valid_from),
+    validUntil: ts(r.valid_until),
+    tags: jsonColumn<string[]>(r.tags),
+    outcomeUses: r.outcome_uses,
+    outcomeSuccesses: r.outcome_successes,
+    supersededBy: r.superseded_by ?? null,
+    embedding: r.embedding == null ? null : jsonColumn<number[]>(r.embedding),
+  };
+}

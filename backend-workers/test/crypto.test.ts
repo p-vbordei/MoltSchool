@@ -48,7 +48,16 @@ describe("canonicalization hardening (H1)", () => {
   });
 
   it("canonicalJson rejects integers with magnitude > 2^53 (A4)", () => {
-    expect(() => canonicalJson({ nonce: 9007199254740993 })).toThrow();
+    // 2**53 + 1 (9007199254740993) is not exactly representable as a JS
+    // double — it rounds down to 2**53 and would no longer throw. Use
+    // 2**53 + 2, which is exactly representable and unambiguously > 2^53.
+    expect(() => canonicalJson({ nonce: 2 ** 53 + 2 })).toThrow();
+  });
+
+  it("canonicalJson accepts exactly 2^53 (boundary, symmetric with Python)", () => {
+    expect(() => canonicalJson({ nonce: 2 ** 53 })).not.toThrow();
+    const out = dec.decode(canonicalJson({ nonce: 2 ** 53 }));
+    expect(out).toBe('{"nonce":9007199254740992}');
   });
 
   it("canonicalJson still serializes finite non-integer floats (audit path)", () => {

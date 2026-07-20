@@ -29,7 +29,7 @@ function canonicalize(obj: unknown): string {
   if (
     typeof obj === "number" &&
     Number.isInteger(obj) &&
-    Math.abs(obj) > Number.MAX_SAFE_INTEGER
+    Math.abs(obj) > 2 ** 53
   ) {
     throw new Error("canonicalize: integer magnitude exceeds 2^53");
   }

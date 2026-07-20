@@ -49,6 +49,18 @@ def test_content_id_allows_bools_ints_strings_arrays_nested():
     assert cid.startswith("sha256:")
 
 
+def test_content_id_accepts_boundary_2_53():
+    """2^53 is exactly representable as a JS double — must be accepted,
+    symmetric with the TS side (see test_canonical.py boundary tests)."""
+    cid = compute_content_id({"nonce": 2**53})
+    assert cid.startswith("sha256:")
+
+
+def test_content_id_rejects_above_boundary():
+    with pytest.raises(ValueError):
+        compute_content_id({"nonce": 2**54})
+
+
 def test_content_id_golden_vector_ab():
     assert compute_content_id({"a": 1, "b": 2}) == (
         "sha256:43258cff783fe7036d8a43033f830adfc60ec037382473548ac742b888292777"

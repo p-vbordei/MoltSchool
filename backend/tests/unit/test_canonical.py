@@ -46,6 +46,19 @@ def test_canonical_rejects_huge_int():
         canonical_json({"nonce": 9007199254740993})
 
 
+def test_canonical_accepts_boundary_2_53():
+    """2^53 is exactly representable as a JS double (and serializes to the same
+    digit string on both backends), so it must be ACCEPTED — only values
+    strictly greater than 2^53 are rejected. Locks symmetry with TS, which
+    used to reject this value via Number.MAX_SAFE_INTEGER (== 2^53 - 1)."""
+    assert canonical_json({"nonce": 2**53}) == b'{"nonce":9007199254740992}'
+
+
+def test_canonical_rejects_above_boundary():
+    with pytest.raises(ValueError):
+        canonical_json({"nonce": 2**54})
+
+
 def test_canonical_still_serializes_finite_floats():
     """Non-integer floats (e.g. audit scores) still serialize — only rejected
     in compute_content_id, not here."""

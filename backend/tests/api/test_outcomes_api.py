@@ -36,8 +36,12 @@ async def test_outcome_reports_success_flow(api_client):
     assert r.status_code == 200, r.text
     assert r.json() == {"ok": True}
 
-    # Re-list → outcome_success_rate is now 1.0
-    r = await api_client.get(f"/v1/kindreds/{fx.slug}/artifacts")
+    # Re-list → outcome_success_rate is now 1.0. task-SEC3: private kindred,
+    # needs the same X-Agent-Pubkey identity as the /ask above.
+    r = await api_client.get(
+        f"/v1/kindreds/{fx.slug}/artifacts",
+        headers={"x-agent-pubkey": pubkey_to_str(fx.ag_pk)},
+    )
     items = r.json()
     target = next(a for a in items if a["content_id"] == cid)
     assert target["outcome_uses"] == 1

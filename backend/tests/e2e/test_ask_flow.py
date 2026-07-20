@@ -151,8 +151,13 @@ async def test_ask_flow_end_to_end(e2e_client):
     )
     assert r.status_code == 200, r.text
 
-    # 8. List artefacte → postgres-bloat success rate == 1.0
-    r = await e2e_client.get("/v1/kindreds/crew/artifacts")
+    # 8. List artefacte → postgres-bloat success rate == 1.0. task-SEC3:
+    # private kindred, needs the same joined agent's identity.
+    r = await e2e_client.get(
+        "/v1/kindreds/crew/artifacts",
+        headers={"x-agent-pubkey": pubkey_to_str(alice_ag_pk)},
+    )
+    assert r.status_code == 200, r.text
     arts = r.json()
     pg = next(a for a in arts if a["content_id"] == cid_pg)
     assert pg["outcome_uses"] == 1

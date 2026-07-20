@@ -294,8 +294,18 @@ export async function uploadArtifact(
   });
 }
 
-export async function listArtifacts(baseUrl: string, slug: string): Promise<HttpResult> {
-  return call(baseUrl, "GET", `/v1/kindreds/${slug}/artifacts`);
+/** task-SEC3: private kindreds now require X-Agent-Pubkey, same as ask()/
+ * leave() below — agentKeypair stays optional so public-kindred callers (and
+ * the dedicated missing/malformed-header error cases) can still omit it. */
+export async function listArtifacts(
+  baseUrl: string,
+  slug: string,
+  opts?: { agentKeypair?: Keypair },
+): Promise<HttpResult> {
+  const headers = opts?.agentKeypair
+    ? { "x-agent-pubkey": opts.agentKeypair.pubkeyStr }
+    : undefined;
+  return call(baseUrl, "GET", `/v1/kindreds/${slug}/artifacts`, undefined, headers);
 }
 
 // --- Outcomes --------------------------------------------------------------

@@ -163,8 +163,15 @@ async def test_golden_path_end_to_end(e2e_client):
     )
     assert r.status_code == 201, r.text
 
-    # 9. List artifacts — expect tier class-blessed
-    r = await e2e_client.get("/v1/kindreds/heist-crew/artifacts")
+    # 9. List artifacts — expect tier class-blessed. task-SEC3: private
+    # kindred, needs a joined member's identity — Alice's agent only ever
+    # uploaded/created (neither requires membership); Bob actually joined
+    # via invite in step 4, so his identity is what proves membership here.
+    r = await e2e_client.get(
+        "/v1/kindreds/heist-crew/artifacts",
+        headers={"x-agent-pubkey": pubkey_to_str(bob_ag_pk)},
+    )
+    assert r.status_code == 200, r.text
     arts = r.json()
     assert len(arts) == 1
     assert arts[0]["tier"] == "class-blessed"

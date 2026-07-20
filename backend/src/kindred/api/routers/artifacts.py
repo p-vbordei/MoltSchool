@@ -1,12 +1,13 @@
 import base64
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Header, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from kindred.api.deps import db_session, get_embedding_provider, get_object_store
 from kindred.api.schemas.artifacts import ArtifactOut, UploadArtifactReq
 from kindred.crypto.keys import str_to_pubkey
 from kindred.embeddings.provider import EmbeddingProvider
+from kindred.facilitator.policy import require_agent_authorized
 from kindred.services.artifacts import list_artifacts, upload_artifact
 from kindred.services.blessings import count_blessings
 from kindred.services.kindreds import get_kindred_by_slug
@@ -56,8 +57,37 @@ async def upload(
 
 
 @router.get("/{slug}/artifacts", response_model=list[ArtifactOut])
-async def list_(slug: str, session: AsyncSession = Depends(db_session)):
+async def list_(
+    slug: str,
+    session: AsyncSession = Depends(db_session),
+    x_agent_pubkey: str | None = Header(None),
+):
     k = await get_kindred_by_slug(session, slug)
+    if not k.is_public:
+        # task-SEC3: private kindreds require agent auth exactly like /ask —
+        # membership + scope + expiry via require_agent_authorized. The
+        # header stays OPTIONAL at the FastAPI level (Header(None), not
+        # Header(...)) because public kindreds must keep working with no
+        # auth at all; when it turns out to be required (private kindred),
+        # the missing-header 422 body is built manually here to match
+        # FastAPI's own Header(...)-required shape byte-for-byte (see
+        # api/deps.py::require_agent_pubkey's docstring for the same split).
+        if x_agent_pubkey is None:
+            raise HTTPException(
+                status_code=422,
+                detail=[{
+                    "type": "missing", "loc": ["header", "x-agent-pubkey"],
+                    "msg": "Field required", "input": None,
+                }],
+            )
+        try:
+            agent_pubkey = str_to_pubkey(x_agent_pubkey)
+        except ValueError as e:
+            raise HTTPException(status_code=401, detail=str(e)) from e
+        await require_agent_authorized(
+            session, agent_pubkey=agent_pubkey, kindred_id=k.id,
+            kindred_slug=slug, action="read",
+        )
     arts = await list_artifacts(session, kindred_id=k.id)
     out = []
     for a in arts:

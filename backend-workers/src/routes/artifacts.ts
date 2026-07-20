@@ -21,6 +21,8 @@ import {
 } from "../crypto.js";
 import { ConflictError, NotFoundError, SignatureError, ValidationError } from "../errors.js";
 import { appendEvent } from "../audit.js";
+import { requireAgentAuthorized } from "../policy.js";
+import { agentPubkeyOrUnauthorized } from "./memberships.js";
 
 // --- services/artifacts.py::ALLOWED_TYPES + regexes, copied verbatim -------
 const ALLOWED_TYPES = new Set([
@@ -239,6 +241,21 @@ export function mountArtifacts() {
     const kRows = await sql`select * from kindreds where slug = ${slug} limit 1`;
     if (kRows.length === 0) throw new NotFoundError(`kindred not found: ${slug}`);
     const k = rowToKindred(kRows[0]);
+
+    // task-SEC3: private kindreds require agent auth exactly like /ask —
+    // reuses the same header parser + requireAgentAuthorized composition,
+    // no reimplementation. Public kindreds are untouched (no auth at all),
+    // matching install.ts's "public kindreds are self-serve" design.
+    if (!k.isPublic) {
+      const agentPubkey = agentPubkeyOrUnauthorized(c);
+      if (agentPubkey instanceof Response) return agentPubkey;
+      await requireAgentAuthorized(sql, {
+        agentPubkey,
+        kindredId: k.id,
+        kindredSlug: slug,
+        action: "read",
+      });
+    }
 
     const rows = await sql`select * from artifacts where kindred_id = ${k.id}`;
     const out = [];

@@ -181,6 +181,35 @@ async def test_leave_sends_agent_header():
 
 
 @respx.mock
+async def test_list_artifacts_sends_agent_header_when_given():
+    # task-SEC3: private kindreds now require X-Agent-Pubkey on the list
+    # call, same as ask()/leave().
+    _, ag_pk = crypto.generate_keypair()
+    route = respx.get(f"{BACKEND}/v1/kindreds/heist/artifacts").mock(
+        return_value=httpx.Response(200, json=[])
+    )
+    api = KindredAPI(BACKEND)
+    out = await api.list_artifacts("heist", agent_pubkey=ag_pk)
+    assert out == []
+    req = route.calls[0].request
+    assert req.headers["x-agent-pubkey"] == crypto.pubkey_to_str(ag_pk)
+
+
+@respx.mock
+async def test_list_artifacts_omits_header_when_no_pubkey_given():
+    # Public kindreds (and callers with no active agent) keep working with
+    # no header at all — agent_pubkey stays optional, defaulting to None.
+    route = respx.get(f"{BACKEND}/v1/kindreds/public-one/artifacts").mock(
+        return_value=httpx.Response(200, json=[])
+    )
+    api = KindredAPI(BACKEND)
+    out = await api.list_artifacts("public-one")
+    assert out == []
+    req = route.calls[0].request
+    assert "x-agent-pubkey" not in req.headers
+
+
+@respx.mock
 async def test_upload_artifact_payload_shape():
     _, ag_pk = crypto.generate_keypair()
     route = respx.post(f"{BACKEND}/v1/kindreds/heist/artifacts").mock(

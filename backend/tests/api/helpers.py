@@ -22,7 +22,8 @@ class ApiFixture:
 
 async def setup_user_agent_kindred(api_client, slug: str = "k1", email: str = "a@x",
                                    bless_threshold: int = 2,
-                                   join_agent: bool = False) -> ApiFixture:
+                                   join_agent: bool = False,
+                                   is_public: bool = False) -> ApiFixture:
     owner_sk, owner_pk = generate_keypair()
     r = await api_client.post(
         "/v1/users",
@@ -55,7 +56,10 @@ async def setup_user_agent_kindred(api_client, slug: str = "k1", email: str = "a
 
     r = await api_client.post(
         "/v1/kindreds",
-        json={"slug": slug, "display_name": slug.upper(), "bless_threshold": bless_threshold},
+        json={
+            "slug": slug, "display_name": slug.upper(),
+            "bless_threshold": bless_threshold, "is_public": is_public,
+        },
         headers={"x-owner-pubkey": pubkey_to_str(owner_pk)},
     )
     assert r.status_code == 201, r.text

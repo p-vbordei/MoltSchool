@@ -246,7 +246,81 @@ describe.each(BACKENDS)("contract @ %s", (baseUrl) => {
     expect(reuploaded.status).toBe(201);
     expect(reuploaded.body).toEqual(uploaded.body);
 
-    const listed = await listArtifacts(baseUrl, fx.slug);
+    // task-SEC3: fx's kindred is private (runFullFlow's default) — fx.agent
+    // joined via invite, so its identity is what the read-auth check needs.
+    const listed = await listArtifacts(baseUrl, fx.slug, { agentKeypair: fx.agent });
+    expect(listed.status).toBe(200);
+    expect(listed.body).toEqual([uploaded.body]);
+  });
+
+  // --- task-SEC3: GET /v1/kindreds/{slug}/artifacts on a PRIVATE kindred now
+  // requires agent auth exactly like /ask; public kindreds are unchanged. ---
+
+  it("GET /v1/kindreds/{slug}/artifacts error case: private kindred, missing X-Agent-Pubkey -> 422, identical both sides", async () => {
+    const owner = await registerUser(baseUrl);
+    expect(owner.status).toBe(201);
+    const created = await createKindred(baseUrl, { ownerPubkeyStr: owner.keypair.pubkeyStr, isPublic: false });
+    expect(created.status).toBe(201);
+
+    const listed = await listArtifacts(baseUrl, created.slug);
+    expect(listed.status).toBe(422);
+    // Same FastAPI-shaped body a genuinely required Header(...) dependency
+    // produces (ground-truthed for /ask, /health, .../leave's identical parsers).
+    expect(listed.body).toEqual({
+      detail: [{ type: "missing", loc: ["header", "x-agent-pubkey"], msg: "Field required", input: null }],
+    });
+  });
+
+  it("GET /v1/kindreds/{slug}/artifacts error case: private kindred, malformed X-Agent-Pubkey -> 401 raw detail body, identical both sides", async () => {
+    const owner = await registerUser(baseUrl);
+    expect(owner.status).toBe(201);
+    const created = await createKindred(baseUrl, { ownerPubkeyStr: owner.keypair.pubkeyStr, isPublic: false });
+    expect(created.status).toBe(201);
+
+    const res = await fetch(`${baseUrl}/v1/kindreds/${created.slug}/artifacts`, {
+      headers: { "x-agent-pubkey": "not-ed25519-format" },
+    });
+    expect(res.status).toBe(401);
+    expect(await res.json()).toEqual({ detail: expect.any(String) });
+  });
+
+  it("GET /v1/kindreds/{slug}/artifacts error case: private kindred, non-member agent -> 403 UnauthorizedError, identical both sides", async () => {
+    const fx = await runFullFlow(baseUrl); // private kindred (default), fx.agent joined
+    const stranger = await crypto.generateKeypair(); // never registered, never joined
+
+    const listed = await listArtifacts(baseUrl, fx.slug, { agentKeypair: stranger });
+    expect(listed.status).toBe(403);
+    expect(listed.body).toEqual({
+      error: "UnauthorizedError",
+      message: "agent is not a member of this kindred",
+    });
+  });
+
+  it("GET /v1/kindreds/{slug}/artifacts: private kindred, joined member -> 200 with the list, identical both sides", async () => {
+    const fx = await runFullFlow(baseUrl); // private kindred (default), fx.agent joined
+    const artifact = buildArtifact({ kindredId: fx.kindredId, logicalName: `privread-${uniqueSuffix()}` });
+    const uploaded = await uploadArtifact(baseUrl, { slug: fx.slug, authorKeypair: fx.agent, artifact });
+    expect(uploaded.status).toBe(201);
+
+    const listed = await listArtifacts(baseUrl, fx.slug, { agentKeypair: fx.agent });
+    expect(listed.status).toBe(200);
+    expect(listed.body).toEqual([uploaded.body]);
+  });
+
+  it("GET /v1/kindreds/{slug}/artifacts: public kindred, no auth at all -> 200 (unchanged), identical both sides", async () => {
+    const owner = await registerUser(baseUrl);
+    expect(owner.status).toBe(201);
+    const agent = await registerAgent(baseUrl, { userId: owner.body.id, ownerKeypair: owner.keypair });
+    expect(agent.status).toBe(201);
+    // isPublic: true, and the agent never joins — proves the read stays
+    // self-serve for public kindreds exactly as before this fix.
+    const created = await createKindred(baseUrl, { ownerPubkeyStr: owner.keypair.pubkeyStr, isPublic: true });
+    expect(created.status).toBe(201);
+    const artifact = buildArtifact({ kindredId: created.body.id, logicalName: `pubread-${uniqueSuffix()}` });
+    const uploaded = await uploadArtifact(baseUrl, { slug: created.slug, authorKeypair: agent.agentKeypair, artifact });
+    expect(uploaded.status).toBe(201);
+
+    const listed = await listArtifacts(baseUrl, created.slug); // no header at all
     expect(listed.status).toBe(200);
     expect(listed.body).toEqual([uploaded.body]);
   });
@@ -418,7 +492,11 @@ describe.each(BACKENDS)("contract @ %s", (baseUrl) => {
     expect(owner.status).toBe(201);
     const agent = await registerAgent(baseUrl, { userId: owner.body.id, ownerKeypair: owner.keypair });
     expect(agent.status).toBe(201);
-    const created = await createKindred(baseUrl, { ownerPubkeyStr: owner.keypair.pubkeyStr, blessThreshold: 1 });
+    // isPublic: true — this flow deliberately skips invite/join (see the
+    // comment below), and task-SEC3's read-auth check only applies to
+    // private kindreds; a private kindred here would 422 the unauthenticated
+    // listArtifacts call below for no reason relevant to what this test covers.
+    const created = await createKindred(baseUrl, { ownerPubkeyStr: owner.keypair.pubkeyStr, blessThreshold: 1, isPublic: true });
     expect(created.status).toBe(201);
 
     // Neither upload nor bless requires the signer to be a kindred member —
@@ -848,7 +926,8 @@ describe.each(BACKENDS)("contract @ %s", (baseUrl) => {
     expect(reported.status).toBe(200);
     expect(reported.body).toEqual({ ok: true });
 
-    const listed = await listArtifacts(baseUrl, created.slug);
+    // task-SEC3: private kindred (default), agent.agentKeypair joined above.
+    const listed = await listArtifacts(baseUrl, created.slug, { agentKeypair: agent.agentKeypair });
     expect(listed.status).toBe(200);
     expect(listed.body).toEqual([
       { ...uploaded.body, tier: "class-blessed", blessings_count: 1, outcome_uses: 1, outcome_successes: 1 },
@@ -1078,7 +1157,10 @@ describe.each(BACKENDS)("contract @ %s", (baseUrl) => {
     const blessed = await blessArtifact(baseUrl, { slug: created.slug, contentId: artifact.contentId, signerKeypair: agent.agentKeypair });
     expect(blessed.status).toBe(201); // artifact_blessed -> event seq 4
 
-    const beforeRollback = await listArtifacts(baseUrl, created.slug);
+    // task-SEC3: private kindred (default); agent.agentKeypair is still a
+    // member at both these points (the seq-1 rollback that undoes the join
+    // itself doesn't happen until further down).
+    const beforeRollback = await listArtifacts(baseUrl, created.slug, { agentKeypair: agent.agentKeypair });
     expect(beforeRollback.body).toEqual([{ ...uploaded.body, tier: "class-blessed", blessings_count: 1 }]);
 
     // Roll back to seq 2: undoes the blessing + the upload; kindred_created
@@ -1087,7 +1169,7 @@ describe.each(BACKENDS)("contract @ %s", (baseUrl) => {
     expect(rolledBackToUpload.status).toBe(200);
     expect(rolledBackToUpload.body).toEqual({ rolled_back_to: 2 });
 
-    const afterUploadRollback = await listArtifacts(baseUrl, created.slug);
+    const afterUploadRollback = await listArtifacts(baseUrl, created.slug, { agentKeypair: agent.agentKeypair });
     expect(afterUploadRollback.status).toBe(200);
     expect(afterUploadRollback.body).toEqual([]);
 
@@ -1312,7 +1394,9 @@ describe.skipIf(!CAN_RUN_INTEROP)("cross-backend interop over the shared Neon DB
     const publishedOnFastapi = await uploadArtifact(fastapi, { slug: fx.slug, authorKeypair: fx.agent, artifact: viaFastapi });
     expect(publishedOnFastapi.status).toBe(201);
 
-    const listedOnWorkers = await listArtifacts(workers, fx.slug);
+    // task-SEC3: fx's kindred is private (runFullFlow's default) — fx.agent
+    // joined via invite, its identity works against EITHER backend (shared DB).
+    const listedOnWorkers = await listArtifacts(workers, fx.slug, { agentKeypair: fx.agent });
     expect(listedOnWorkers.status).toBe(200);
     const foundOnWorkers = (listedOnWorkers.body as Array<Record<string, unknown>>).find(
       (a) => a.content_id === viaFastapi.contentId,
@@ -1325,7 +1409,7 @@ describe.skipIf(!CAN_RUN_INTEROP)("cross-backend interop over the shared Neon DB
     const publishedOnWorkers = await uploadArtifact(workers, { slug: fx.slug, authorKeypair: fx.agent, artifact: viaWorkers });
     expect(publishedOnWorkers.status).toBe(201);
 
-    const listedOnFastapi = await listArtifacts(fastapi, fx.slug);
+    const listedOnFastapi = await listArtifacts(fastapi, fx.slug, { agentKeypair: fx.agent });
     expect(listedOnFastapi.status).toBe(200);
     const foundOnFastapi = (listedOnFastapi.body as Array<Record<string, unknown>>).find(
       (a) => a.content_id === viaWorkers.contentId,
@@ -1336,7 +1420,7 @@ describe.skipIf(!CAN_RUN_INTEROP)("cross-backend interop over the shared Neon DB
     // shared table, not per-backend storage. Re-fetch listedOnWorkers here:
     // the copy captured earlier predates the Workers-side upload above and
     // would only ever contain the first artifact.
-    const listedOnWorkersAfterBoth = await listArtifacts(workers, fx.slug);
+    const listedOnWorkersAfterBoth = await listArtifacts(workers, fx.slug, { agentKeypair: fx.agent });
     expect(listedOnWorkersAfterBoth.status).toBe(200);
     const idsOnFastapi = (listedOnFastapi.body as Array<{ content_id: string }>).map((a) => a.content_id);
     const idsOnWorkers = (listedOnWorkersAfterBoth.body as Array<{ content_id: string }>).map((a) => a.content_id);
@@ -1350,7 +1434,10 @@ describe.skipIf(!CAN_RUN_INTEROP)("cross-backend interop over the shared Neon DB
     const agent = await registerAgent(fastapi, { userId: owner.body.id, ownerKeypair: owner.keypair });
     expect(agent.status).toBe(201);
     // bless_threshold: 1 so a single blessing is enough to flip the tier.
-    const created = await createKindred(fastapi, { ownerPubkeyStr: owner.keypair.pubkeyStr, blessThreshold: 1 });
+    // isPublic: true — this test never joins the agent (upload/bless don't
+    // require membership), so a private kindred would 422 the unauthenticated
+    // listArtifacts calls below for no reason relevant to what's covered here.
+    const created = await createKindred(fastapi, { ownerPubkeyStr: owner.keypair.pubkeyStr, blessThreshold: 1, isPublic: true });
     expect(created.status).toBe(201);
 
     // Artifact 1: published + blessed via FastAPI; tier flip observed via Workers.

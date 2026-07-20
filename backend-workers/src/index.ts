@@ -1,4 +1,4 @@
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import { KindredError, errorStatus } from "./errors.js";
 import { mountUsers } from "./routes/users.js";
 
@@ -34,26 +34,41 @@ app.get("/healthz", (c) => c.json({ status: "ok" }));
 app.route("/v1/users", mountUsers());
 
 // Shared error envelope: `{"error": <ErrorName>, "message": <msg>}`, mirroring
-// backend/src/kindred/api/main.py's two exception handlers combined into one.
-// A KindredError subclass maps to its status via errorStatus() (NotFound 404
-// / Conflict 409 / Validation 400 / Signature 401 / Unauthorized 403 / bare
-// KindredError 500). Anything else — a plain thrown Error, e.g. bad hex/
-// base64/datetime/pubkey decode — maps to 400 ValidationError, mirroring
-// FastAPI's separate bare-`ValueError` handler, not the framework default 500.
-// ponytail: this also catches genuine bugs (a stray TypeError) as 400, which
-// Python's ValueError-only handler wouldn't — JS has no built-in equivalent
-// of that specific split. Upgrade path if it bites: give decode helpers a
-// dedicated error class instead of a catch-all here.
-app.onError((err, c) => {
+// backend/src/kindred/api/main.py's KindredError exception handler. A
+// KindredError subclass maps to its status via errorStatus() (NotFound 404 /
+// Conflict 409 / Validation 400 / Signature 401 / Unauthorized 403 / bare
+// KindredError 500) — this includes decode/parse failures (bad hex/pubkey/
+// datetime), since those throw sites now raise ValidationError instead of a
+// bare Error (src/crypto.ts, src/db.ts, src/routes/users.ts), matching
+// FastAPI's separate bare-`ValueError` handler which also maps to 400.
+//
+// Anything that is NOT a KindredError is a genuine bug (a stray TypeError,
+// a raw Postgres error from a non-atomic insert racing a unique constraint,
+// etc.) — mirroring FastAPI, which has no handler for these and lets them
+// fall through to Starlette's default. Verified live against backend/ by
+// racing two concurrent POST /v1/users with the same email (the non-atomic
+// select-then-insert in both backends' register_user): FastAPI returns
+// `HTTP/1.1 500`, `content-type: text/plain; charset=utf-8`, body
+// `Internal Server Error`. Reproduced status/content-type/body exactly here.
+// (One deliberate, harmless divergence: FastAPI's response is missing
+// `x-request-id` on this path because the exception there propagates past
+// RequestIdMiddleware's header-setting line entirely; Hono's dispatch model
+// instead resolves onError into a normal response before the outer request-id
+// middleware runs, so it still stamps the header. Keeping it is strictly more
+// debuggable and nothing depends on its absence.)
+export function errorHandler(err: unknown, c: Context): Response {
+  if (!(err instanceof KindredError)) {
+    return new Response("Internal Server Error", {
+      status: 500,
+      headers: { "content-type": "text/plain; charset=utf-8" },
+    });
+  }
   const rid = c.get("requestId") ?? crypto.randomUUID();
-  const name = err instanceof KindredError ? err.name : "ValidationError";
-  const status = err instanceof KindredError ? errorStatus(err) : 400;
-  const res = c.json(
-    { error: name, message: err instanceof Error ? err.message : String(err) },
-    status as any,
-  );
+  const res = c.json({ error: err.name, message: err.message }, errorStatus(err) as any);
   res.headers.set("x-request-id", rid);
   return res;
-});
+}
+
+app.onError(errorHandler);
 
 export default app;

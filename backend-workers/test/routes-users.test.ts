@@ -45,6 +45,22 @@ describe("pythonIsoformat (mirrors datetime.fromisoformat(x).isoformat())", () =
     expect(pythonIsoformat("2026-08-19T18:12+00:00")).toBe("2026-08-19T18:12:00+00:00");
   });
 
+  // Ground-truthed against CPython 3.12 (backend/'s interpreter):
+  //   uv run python3 -c "from datetime import datetime; \
+  //     print(datetime.fromisoformat('2026-08-19T18:12:19.1234567').isoformat())"
+  //   -> 2026-08-19T18:12:19.123456
+  it("truncates a 7+ digit fractional part to 6 digits (matches CPython's truncation, not a throw)", () => {
+    expect(pythonIsoformat("2026-08-19T18:12:19.1234567")).toBe("2026-08-19T18:12:19.123456");
+  });
+
+  // Ground-truthed against CPython 3.12:
+  //   uv run python3 -c "from datetime import datetime; \
+  //     print(datetime.fromisoformat('2026-08-19T18:12:19+02').isoformat())"
+  //   -> 2026-08-19T18:12:19+02:00
+  it("defaults a bare +HH offset's missing minutes to :00 (matches CPython, not a throw)", () => {
+    expect(pythonIsoformat("2026-08-19T18:12:19+02")).toBe("2026-08-19T18:12:19+02:00");
+  });
+
   it("throws (mapped to 400 ValidationError by the shared onError handler) on garbage input", () => {
     expect(() => pythonIsoformat("not-a-date")).toThrow();
   });

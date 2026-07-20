@@ -1,6 +1,7 @@
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex, hexToBytes, utf8ToBytes } from "@noble/hashes/utils.js";
 import * as ed from "@noble/ed25519";
+import { ValidationError } from "./errors.js";
 
 export { bytesToHex, hexToBytes };
 
@@ -24,24 +25,24 @@ const LONE_SURROGATE_RE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF
 // Deterministic JSON: sorted keys recursively, no whitespace, UTF-8, no ascii escape.
 function canonicalize(obj: unknown): string {
   if (typeof obj === "number" && !Number.isFinite(obj)) {
-    throw new Error("canonicalize: NaN/Infinity are not representable");
+    throw new ValidationError("canonicalize: NaN/Infinity are not representable");
   }
   if (
     typeof obj === "number" &&
     Number.isInteger(obj) &&
     Math.abs(obj) > 2 ** 53
   ) {
-    throw new Error("canonicalize: integer magnitude exceeds 2^53");
+    throw new ValidationError("canonicalize: integer magnitude exceeds 2^53");
   }
   if (typeof obj === "string" && LONE_SURROGATE_RE.test(obj)) {
-    throw new Error("canonicalize: string contains a lone surrogate");
+    throw new ValidationError("canonicalize: string contains a lone surrogate");
   }
   if (obj === null || typeof obj !== "object") return JSON.stringify(obj);
   if (Array.isArray(obj)) return "[" + obj.map(canonicalize).join(",") + "]";
   const keys = Object.keys(obj as Record<string, unknown>).sort(codePointCompare);
   return "{" + keys.map((k) => {
     if (LONE_SURROGATE_RE.test(k)) {
-      throw new Error("canonicalize: string contains a lone surrogate");
+      throw new ValidationError("canonicalize: string contains a lone surrogate");
     }
     return JSON.stringify(k) + ":" + canonicalize((obj as Record<string, unknown>)[k]);
   }).join(",") + "}";
@@ -57,7 +58,7 @@ export function canonicalJson(obj: unknown): Uint8Array {
 // formatting between JS and Python.
 function assertIntegerOnly(v: unknown): void {
   if (typeof v === "number" && !Number.isInteger(v)) {
-    throw new Error("computeContentId: non-integer numbers are not allowed");
+    throw new ValidationError("computeContentId: non-integer numbers are not allowed");
   }
   if (Array.isArray(v)) {
     for (const item of v) assertIntegerOnly(item);
@@ -83,6 +84,14 @@ export async function verify(pk: Uint8Array, msg: Uint8Array, sig: Uint8Array): 
 export function pubkeyToStr(pk: Uint8Array): string { return "ed25519:" + bytesToHex(pk); }
 
 export function strToPubkey(s: string): Uint8Array {
-  if (!s.startsWith("ed25519:")) throw new Error(`unsupported key format: ${s.slice(0, 10)}`);
-  return hexToBytes(s.slice("ed25519:".length));
+  if (!s.startsWith("ed25519:")) throw new ValidationError(`unsupported key format: ${s.slice(0, 10)}`);
+  // hexToBytes (from @noble/hashes) throws a bare TypeError/RangeError on bad
+  // hex — the ValueError-equivalent for a decode failure — so rethrow as
+  // ValidationError to keep it a 400, not a 500, under the shared onError
+  // handler (see src/index.ts).
+  try {
+    return hexToBytes(s.slice("ed25519:".length));
+  } catch (e) {
+    throw new ValidationError(e instanceof Error ? e.message : String(e));
+  }
 }

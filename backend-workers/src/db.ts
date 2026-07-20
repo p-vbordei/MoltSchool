@@ -11,6 +11,8 @@
 // and `ts` normalize defensively from either plausible form.
 
 import { neon } from "@neondatabase/serverless";
+import { bytesToHex } from "@noble/hashes/utils.js";
+import { ValidationError } from "./errors.js";
 
 export function getSql(env: { DATABASE_URL: string }) {
   return neon(env.DATABASE_URL);
@@ -28,7 +30,19 @@ export function bytea(v: unknown): Uint8Array {
     }
     return out;
   }
-  throw new Error(`bytea: unsupported value type ${typeof v}`);
+  throw new ValidationError(`bytea: unsupported value type ${typeof v}`);
+}
+
+/** Postgres bytea input accepts a `\x`-prefixed hex string regardless of the
+ * server's bytea_output setting (verified against the live Neon DB) — used
+ * instead of relying on the neon driver's own Buffer-instance detection,
+ * which we can't verify without reading its bundled internals. Symmetric
+ * with `bytea()` above, which unpacks this same format on the read side.
+ * Shared by every route that writes a bytea column (users/agents pubkeys and
+ * sigs today; artifacts' author_pubkey/author_sig, invite/membership sigs
+ * later). */
+export function byteaHex(b: Uint8Array): string {
+  return "\\x" + bytesToHex(b);
 }
 
 /** Normalize a TIMESTAMPTZ value to an ISO-8601 string. Accepts a JS Date or

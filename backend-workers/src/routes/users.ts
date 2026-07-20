@@ -7,18 +7,9 @@
 // the same one wins on both backends.
 import { Hono } from "hono";
 import type { Env } from "../index.js";
-import { getSql, rowToUser } from "../db.js";
-import { strToPubkey, pubkeyToStr, canonicalJson, verify, hexToBytes, bytesToHex } from "../crypto.js";
-import { ConflictError, NotFoundError, SignatureError } from "../errors.js";
-
-/** Postgres bytea input accepts a `\x`-prefixed hex string regardless of the
- * server's bytea_output setting (verified against the live Neon DB) — used
- * instead of relying on the neon driver's own Buffer-instance detection,
- * which we can't verify without reading its bundled internals. Symmetric
- * with db.ts's `bytea()` reader, which already unpacks this same format. */
-function byteaHex(b: Uint8Array): string {
-  return "\\x" + bytesToHex(b);
-}
+import { getSql, rowToUser, byteaHex } from "../db.js";
+import { strToPubkey, pubkeyToStr, canonicalJson, verify, hexToBytes } from "../crypto.js";
+import { ConflictError, NotFoundError, SignatureError, ValidationError } from "../errors.js";
 
 // Mirrors Python's `datetime.fromisoformat(x).isoformat()` round-trip that
 // services/agents.py::register_agent performs on `expires_at` BEFORE
@@ -30,16 +21,27 @@ function byteaHex(b: Uint8Array): string {
 // seconds/offset, "Z" or "+HH:MM[:SS]") — Python 3.11+'s fromisoformat also
 // accepts a few rarer forms (hour-only time, week dates); extend if a real
 // client ever needs them.
+//
+// Fraction group is `\d+` (not `\d{1,6}`): CPython's fromisoformat() accepts
+// 7+ fractional digits and *truncates* to microseconds rather than rejecting
+// — a `{1,6}` cap would refuse to match at all and throw instead. Offset
+// minutes are optional (`(?::?\d{2})?` after the mandatory `\d{2}` hour) since
+// CPython also accepts a bare `+HH` offset, defaulting minutes to `:00`.
+// Ground-truthed against CPython 3.12 (backend/'s interpreter):
+//   fromisoformat('2026-08-19T18:12:19.1234567').isoformat()
+//     -> '2026-08-19T18:12:19.123456'  (truncated to 6 digits)
+//   fromisoformat('2026-08-19T18:12:19+02').isoformat()
+//     -> '2026-08-19T18:12:19+02:00'   (missing minutes default to 00)
 const ISO_RE =
-  /^(\d{4}-\d{2}-\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:[.,](\d{1,6}))?)?(Z|[+-]\d{2}:?\d{2}(?::?\d{2})?)?$/;
+  /^(\d{4}-\d{2}-\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:[.,](\d+))?)?(Z|[+-]\d{2}(?::?\d{2}(?::?\d{2})?)?)?$/;
 
 export function pythonIsoformat(input: string): string {
   const m = ISO_RE.exec(input);
-  if (!m) throw new Error(`Invalid isoformat string: ${input}`);
+  if (!m) throw new ValidationError(`Invalid isoformat string: ${input}`);
   const [, date, hh, mm, ss, frac, off] = m;
   let out = `${date}T${hh}:${mm}:${ss ?? "00"}`;
   if (frac) {
-    const micros = frac.padEnd(6, "0");
+    const micros = frac.slice(0, 6).padEnd(6, "0");
     if (micros !== "000000") out += `.${micros}`;
   }
   if (off) {
@@ -49,7 +51,7 @@ export function pythonIsoformat(input: string): string {
       const sign = off[0];
       const digits = off.slice(1).replace(/:/g, "");
       const oh = digits.slice(0, 2);
-      const om = digits.slice(2, 4);
+      const om = digits.slice(2, 4) || "00";
       const os = digits.slice(4, 6);
       out += `${sign}${oh}:${om}${os ? `:${os}` : ""}`;
     }
@@ -102,7 +104,16 @@ export function mountUsers() {
     // a decode failure wins over a 404/401 raised inside the service.
     const agentPubkey = strToPubkey(body.agent_pubkey);
     const expiresAt = pythonIsoformat(body.expires_at);
-    const sig = hexToBytes(body.sig);
+    // hexToBytes (from @noble/hashes) throws a bare TypeError/RangeError on
+    // bad hex — the ValueError-equivalent for a decode failure (mirrors
+    // Python's `bytes.fromhex(req.sig)` in agents.py) — rethrow as
+    // ValidationError to keep it a 400, not a 500.
+    let sig: Uint8Array;
+    try {
+      sig = hexToBytes(body.sig);
+    } catch (e) {
+      throw new ValidationError(e instanceof Error ? e.message : String(e));
+    }
 
     const sql = getSql(c.env);
     const ownerRows = await sql`select * from users where id = ${userId} limit 1`;

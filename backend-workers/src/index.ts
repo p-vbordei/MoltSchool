@@ -3,6 +3,7 @@ import { KindredError, errorStatus } from "./errors.js";
 import { mountUsers } from "./routes/users.js";
 import { mountKindreds } from "./routes/kindreds.js";
 import { mountMemberships } from "./routes/memberships.js";
+import { mountArtifacts } from "./routes/artifacts.js";
 
 type RateLimit = any;
 
@@ -35,6 +36,7 @@ app.use("*", async (c, next) => {
 app.get("/healthz", (c) => c.json({ status: "ok" }));
 app.route("/v1/users", mountUsers());
 app.route("/v1/kindreds", mountKindreds());
+app.route("/v1/kindreds", mountArtifacts());
 app.route("/v1", mountMemberships());
 
 // Shared error envelope: `{"error": <ErrorName>, "message": <msg>}`, mirroring

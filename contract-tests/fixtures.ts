@@ -239,12 +239,52 @@ export function buildArtifact(opts: { kindredId: string; logicalName: string }):
   return { metadata, bodyBytes, contentId };
 }
 
+/** Builds a `repo_ref`-type KAF envelope — exercises services/artifacts.py::
+ * _validate_type_specific's repo_ref rules (https:// repo_url, 40-char lowercase
+ * hex commit_sha, non-empty summary). `bodyOverrides` lets a test corrupt one
+ * field (e.g. commit_sha) while keeping the rest well-formed. */
+export function buildRepoRefArtifact(opts: {
+  kindredId: string;
+  logicalName: string;
+  bodyOverrides?: Record<string, unknown>;
+}): BuiltArtifact {
+  const bodyObj = {
+    repo_url: "https://github.com/kindred/backend",
+    commit_sha: "a".repeat(40),
+    summary: "contract-test repo_ref body",
+    ...opts.bodyOverrides,
+  };
+  const bodyBytes = crypto.utf8ToBytes(JSON.stringify(bodyObj));
+  const now = new Date();
+  const metadata = {
+    kaf_version: "0.1",
+    type: "repo_ref",
+    logical_name: opts.logicalName,
+    kindred_id: opts.kindredId,
+    valid_from: now.toISOString(),
+    valid_until: new Date(now.getTime() + 180 * 86_400_000).toISOString(),
+    tags: [] as string[],
+    body_sha256: crypto.computeContentId(bodyBytes),
+  };
+  const contentId = crypto.computeContentId(metadata);
+  return { metadata, bodyBytes, contentId };
+}
+
 export async function uploadArtifact(
   baseUrl: string,
-  opts: { slug: string; authorKeypair: Keypair; artifact: BuiltArtifact },
+  opts: {
+    slug: string;
+    authorKeypair: Keypair;
+    artifact: BuiltArtifact;
+    // Signs with a DIFFERENT keypair than the declared author_pubkey — lets
+    // callers construct a forged-signature request without hand-rolling the
+    // whole POST body. Defaults to authorKeypair (the normal, honest path).
+    signWithKeypair?: Keypair;
+  },
 ): Promise<HttpResult> {
+  const signer = opts.signWithKeypair ?? opts.authorKeypair;
   const sig = crypto.bytesToHex(
-    await crypto.sign(opts.authorKeypair.skHex, crypto.utf8ToBytes(opts.artifact.contentId)),
+    await crypto.sign(signer.skHex, crypto.utf8ToBytes(opts.artifact.contentId)),
   );
   return call(baseUrl, "POST", `/v1/kindreds/${opts.slug}/artifacts`, {
     metadata: opts.artifact.metadata,
@@ -256,6 +296,27 @@ export async function uploadArtifact(
 
 export async function listArtifacts(baseUrl: string, slug: string): Promise<HttpResult> {
   return call(baseUrl, "GET", `/v1/kindreds/${slug}/artifacts`);
+}
+
+// --- Blessings ---------------------------------------------------------------
+
+/** Mirrors backend/src/kindred/api/schemas/blessings.py::AddBlessingReq +
+ * services/blessings.py::add_blessing — the signer signs the content_id
+ * STRING's UTF-8 bytes (same preimage shape as the author signature on
+ * upload), not the metadata object. */
+export async function blessArtifact(
+  baseUrl: string,
+  opts: { slug: string; contentId: string; signerKeypair: Keypair },
+): Promise<HttpResult> {
+  const sig = crypto.bytesToHex(
+    await crypto.sign(opts.signerKeypair.skHex, crypto.utf8ToBytes(opts.contentId)),
+  );
+  return call(
+    baseUrl,
+    "POST",
+    `/v1/kindreds/${opts.slug}/artifacts/${encodeURIComponent(opts.contentId)}/bless`,
+    { signer_pubkey: opts.signerKeypair.pubkeyStr, sig },
+  );
 }
 
 // --- Composed flow: register user -> agent -> kindred -> invite -> join ----

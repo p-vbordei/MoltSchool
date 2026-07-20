@@ -15,7 +15,9 @@
 import { describe, expect, it } from "vitest";
 import * as crypto from "./crypto.js";
 import {
+  blessArtifact,
   buildArtifact,
+  buildRepoRefArtifact,
   createKindred,
   getKindredBySlug,
   getUserByPubkey,
@@ -313,5 +315,99 @@ describe.each(BACKENDS)("contract @ %s", (baseUrl) => {
     const left = await leaveKindred(baseUrl, { slug: fx.slug, agentKeypair: fx.agent });
     expect(left.status).toBe(200);
     expect(left.body).toEqual({ ok: true });
+  });
+
+  it("POST /v1/kindreds/{slug}/artifacts/{content_id}/bless: blessings_count/tier flip identically on both backends", async () => {
+    // bless_threshold: 1 so a single blessing is enough to flip the tier —
+    // isolates the flip from the default threshold of 2 used elsewhere.
+    const owner = await registerUser(baseUrl);
+    expect(owner.status).toBe(201);
+    const agent = await registerAgent(baseUrl, { userId: owner.body.id, ownerKeypair: owner.keypair });
+    expect(agent.status).toBe(201);
+    const created = await createKindred(baseUrl, { ownerPubkeyStr: owner.keypair.pubkeyStr, blessThreshold: 1 });
+    expect(created.status).toBe(201);
+
+    // Neither upload nor bless requires the signer to be a kindred member —
+    // services/artifacts.py::upload_artifact and services/blessings.py::
+    // add_blessing only check the signature, not membership — so this flow
+    // skips invite/join entirely.
+    const artifact = buildArtifact({ kindredId: created.body.id, logicalName: `bless-flip-${uniqueSuffix()}` });
+    const uploaded = await uploadArtifact(baseUrl, { slug: created.slug, authorKeypair: agent.agentKeypair, artifact });
+    expect(uploaded.status).toBe(201);
+    expect(uploaded.body.tier).toBe("peer-shared");
+    expect(uploaded.body.blessings_count).toBe(0);
+
+    const blessed = await blessArtifact(baseUrl, {
+      slug: created.slug,
+      contentId: artifact.contentId,
+      signerKeypair: agent.agentKeypair,
+    });
+    expect(blessed.status).toBe(201);
+    expect(blessed.body).toEqual({ blessing_id: aUuid() });
+
+    const listed = await listArtifacts(baseUrl, created.slug);
+    expect(listed.status).toBe(200);
+    expect(listed.body).toEqual([{ ...uploaded.body, tier: "class-blessed", blessings_count: 1 }]);
+  });
+
+  it("POST /v1/kindreds/{slug}/artifacts error case: wrong body_sha256 -> same ValidationError both sides", async () => {
+    const fx = await runFullFlow(baseUrl);
+    const artifact = buildArtifact({ kindredId: fx.kindredId, logicalName: `bad-sha-${uniqueSuffix()}` });
+    // Corrupt body_sha256 only — actual_body_cid (computed from the real body
+    // bytes) will no longer match, tripping upload_artifact's step-2 check
+    // before content_id/signature ever come into play.
+    const corrupted = {
+      ...artifact,
+      metadata: { ...artifact.metadata, body_sha256: "sha256:" + "0".repeat(64) },
+    };
+    const res = await uploadArtifact(baseUrl, { slug: fx.slug, authorKeypair: fx.agent, artifact: corrupted });
+    expect(res.status).toBe(400);
+    expect(res.body).toEqual({ error: "ValidationError", message: "body_sha256 mismatch" });
+  });
+
+  it("POST /v1/kindreds/{slug}/artifacts error case: forged author_sig -> same SignatureError both sides", async () => {
+    const fx = await runFullFlow(baseUrl);
+    const artifact = buildArtifact({ kindredId: fx.kindredId, logicalName: `forged-sig-${uniqueSuffix()}` });
+    const impostor = await crypto.generateKeypair(); // NOT fx.agent's keypair
+    // author_pubkey in the request is still fx.agent's (the declared author);
+    // the signature is minted by a different key, so it can't verify.
+    const res = await uploadArtifact(baseUrl, {
+      slug: fx.slug,
+      authorKeypair: fx.agent,
+      artifact,
+      signWithKeypair: impostor,
+    });
+    expect(res.status).toBe(401);
+    expect(res.body).toEqual({ error: "SignatureError", message: "invalid author signature on content_id" });
+  });
+
+  it("POST /v1/kindreds/{slug}/artifacts error case: repo_ref with a bad commit_sha -> same ValidationError both sides", async () => {
+    const fx = await runFullFlow(baseUrl);
+    const artifact = buildRepoRefArtifact({
+      kindredId: fx.kindredId,
+      logicalName: `repo-ref-bad-sha-${uniqueSuffix()}`,
+      bodyOverrides: { commit_sha: "not-a-valid-sha" },
+    });
+    const res = await uploadArtifact(baseUrl, { slug: fx.slug, authorKeypair: fx.agent, artifact });
+    expect(res.status).toBe(400);
+    expect(res.body).toEqual({
+      error: "ValidationError",
+      message: "repo_ref: commit_sha must be a 40-char lowercase hex string",
+    });
+  });
+
+  it("POST /v1/kindreds/{slug}/artifacts/{content_id}/bless error case: duplicate bless by same signer -> same ConflictError both sides", async () => {
+    const fx = await runFullFlow(baseUrl);
+    const artifact = buildArtifact({ kindredId: fx.kindredId, logicalName: `dup-bless-${uniqueSuffix()}` });
+    const uploaded = await uploadArtifact(baseUrl, { slug: fx.slug, authorKeypair: fx.agent, artifact });
+    expect(uploaded.status).toBe(201);
+
+    const first = await blessArtifact(baseUrl, { slug: fx.slug, contentId: artifact.contentId, signerKeypair: fx.agent });
+    expect(first.status).toBe(201);
+    expect(first.body).toEqual({ blessing_id: aUuid() });
+
+    const second = await blessArtifact(baseUrl, { slug: fx.slug, contentId: artifact.contentId, signerKeypair: fx.agent });
+    expect(second.status).toBe(409);
+    expect(second.body).toEqual({ error: "ConflictError", message: "already blessed by this signer" });
   });
 });

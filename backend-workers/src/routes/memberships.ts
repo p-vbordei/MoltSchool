@@ -13,17 +13,21 @@ import { strToPubkey, hexToBytes, bytesToHex, verify, base64Decode } from "../cr
 import { NotFoundError, SignatureError, ValidationError } from "../errors.js";
 import { appendEvent } from "../audit.js";
 
-// _parse_agent_pubkey (routers/memberships.py): malformed/missing header ->
-// 401 with FastAPI's raw HTTPException body (`{"detail": ...}`), same
-// divergence from the KindredError envelope as kindreds.ts's
-// ownerPubkeyOrUnauthorized — see that file's comment for the missing-header
-// simplification (422 not reproduced). Exported — routers/ask.py's
-// `_parse_agent_pubkey` dependency has the identical shape, so ask.ts reuses
-// this instead of re-implementing it.
+// _parse_agent_pubkey (routers/memberships.py, ask.py, network_health.py,
+// outcomes.py): malformed header -> 401 with FastAPI's raw HTTPException
+// body (`{"detail": ...}`), same divergence from the KindredError envelope
+// as kindreds.ts's ownerPubkeyOrUnauthorized. A genuinely MISSING header is
+// FastAPI's own Header(...)-required 422 — ground-truthed against a live
+// FastAPI instance, reproduced verbatim (see that file's comment for the
+// full rationale). Exported — ask.ts/health.ts/outcomes.ts all reuse this
+// instead of re-implementing it.
 export function agentPubkeyOrUnauthorized(c: Context): Uint8Array | Response {
   const header = c.req.header("x-agent-pubkey");
   if (header === undefined) {
-    return c.json({ detail: "field required" }, 401);
+    return c.json(
+      { detail: [{ type: "missing", loc: ["header", "x-agent-pubkey"], msg: "Field required", input: null }] },
+      422,
+    );
   }
   try {
     return strToPubkey(header);

@@ -143,10 +143,11 @@ async def test_ask_flow_end_to_end(e2e_client):
     assert body["provenance"][0]["logical_name"] == "postgres-bloat"
     assert body["provenance"][0]["tier"] == "class-blessed"
 
-    # 7. Report success
+    # 7. Report success — as the same agent that asked.
     r = await e2e_client.post(
         "/v1/ask/outcome",
         json={"audit_id": body["audit_id"], "result": "success"},
+        headers={"x-agent-pubkey": pubkey_to_str(alice_ag_pk)},
     )
     assert r.status_code == 200, r.text
 

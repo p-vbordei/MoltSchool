@@ -301,15 +301,27 @@ export async function listArtifacts(baseUrl: string, slug: string): Promise<Http
 // --- Outcomes --------------------------------------------------------------
 
 /** Mirrors backend/src/kindred/api/schemas/outcomes.py::ReportOutcomeReq —
- * no signature involved, just an audit_id + result + optional notes/chosen_content_id. */
+ * audit_id + result + optional notes/chosen_content_id, plus (task-SEC)
+ * the X-Agent-Pubkey header required to prove the caller is the same agent
+ * that made the original /ask. `agentKeypair` is optional so error-case
+ * tests (unknown audit_id, invalid result) that don't care about a REAL
+ * agent can still send SOME well-formed header — omit it entirely to
+ * exercise the missing-header (422) path instead. */
 export async function reportOutcome(
   baseUrl: string,
-  opts: { auditId: string; result: string; notes?: string; chosenContentId?: string | null },
+  opts: {
+    auditId: string;
+    result: string;
+    notes?: string;
+    chosenContentId?: string | null;
+    agentKeypair?: Keypair;
+  },
 ): Promise<HttpResult> {
   const body: Record<string, unknown> = { audit_id: opts.auditId, result: opts.result };
   if (opts.notes !== undefined) body.notes = opts.notes;
   if (opts.chosenContentId !== undefined) body.chosen_content_id = opts.chosenContentId;
-  return call(baseUrl, "POST", "/v1/ask/outcome", body);
+  const headers = opts.agentKeypair ? { "x-agent-pubkey": opts.agentKeypair.pubkeyStr } : undefined;
+  return call(baseUrl, "POST", "/v1/ask/outcome", body, headers);
 }
 
 // --- Network health ----------------------------------------------------------

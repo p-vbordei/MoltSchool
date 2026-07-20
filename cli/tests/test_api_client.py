@@ -149,6 +149,26 @@ async def test_join_signs_accept_body_with_agent_sk():
 
 
 @respx.mock
+async def test_report_outcome_sends_agent_header():
+    _, ag_pk = crypto.generate_keypair()
+    route = respx.post(f"{BACKEND}/v1/ask/outcome").mock(
+        return_value=httpx.Response(200, json={"ok": True})
+    )
+    api = KindredAPI(BACKEND)
+    out = await api.report_outcome(
+        audit_id="aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+        agent_pubkey=ag_pk,
+        result="success",
+    )
+    assert out == {"ok": True}
+    req = route.calls[0].request
+    assert req.headers["x-agent-pubkey"] == crypto.pubkey_to_str(ag_pk)
+    body = json.loads(req.content)
+    assert body["audit_id"] == "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+    assert body["result"] == "success"
+
+
+@respx.mock
 async def test_leave_sends_agent_header():
     _, ag_pk = crypto.generate_keypair()
     route = respx.post(f"{BACKEND}/v1/kindreds/heist/leave").mock(

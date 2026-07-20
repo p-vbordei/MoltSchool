@@ -244,7 +244,7 @@ class KindredAPI:
         )
 
     async def report_outcome(
-        self, *, audit_id: str, result: str, notes: str = "",
+        self, *, audit_id: str, agent_pubkey: bytes, result: str, notes: str = "",
         chosen_content_id: str | None = None,
     ) -> dict:
         return await self._request(
@@ -254,4 +254,5 @@ class KindredAPI:
                 "audit_id": audit_id, "result": result, "notes": notes,
                 "chosen_content_id": chosen_content_id,
             },
+            headers={"x-agent-pubkey": crypto.pubkey_to_str(agent_pubkey)},
         )

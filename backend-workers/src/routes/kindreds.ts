@@ -56,13 +56,20 @@ const PUBLIC_INSTALL_INVITE_TTL_MS = 15 * 60 * 1000;
 // that renders `{"detail": ...}`, NOT the KindredError envelope (`{error,
 // message}`) that the shared onError in index.ts produces. So this returns a
 // Response outright instead of throwing, bypassing that envelope entirely.
-// ponytail: a genuinely MISSING header is FastAPI's Header(...)-required 422
-// (a pydantic-shaped body); not required by the contract brief's 5 named
-// error cases, so treated the same as malformed (401) here rather than
-// reproducing FastAPI's 422 validation-error body shape.
+// A genuinely MISSING header is FastAPI's own Header(...)-required 422 —
+// ground-truthed against a live FastAPI instance (`curl` with no header
+// yields exactly this pydantic-shaped body) — reproduced verbatim here,
+// not just "some 4xx", since task-SEC's contract-tests assert the two
+// error cases (missing/malformed) byte-identically on both backends.
 export function ownerPubkeyOrUnauthorized(c: Context): Uint8Array | Response {
   const header = c.req.header("x-owner-pubkey");
-  if (!header || !header.startsWith("ed25519:")) {
+  if (header === undefined) {
+    return c.json(
+      { detail: [{ type: "missing", loc: ["header", "x-owner-pubkey"], msg: "Field required", input: null }] },
+      422,
+    );
+  }
+  if (!header.startsWith("ed25519:")) {
     return c.json({ detail: "expected ed25519:hex prefix" }, 401);
   }
   try {

@@ -682,6 +682,7 @@ describe.each(BACKENDS)("contract @ %s", (baseUrl) => {
       auditId: asked.body.audit_id,
       result: "success",
       chosenContentId: artifact.contentId,
+      agentKeypair: agent.agentKeypair,
     });
     expect(reported.status).toBe(200);
     expect(reported.body).toEqual({ ok: true });
@@ -694,11 +695,20 @@ describe.each(BACKENDS)("contract @ %s", (baseUrl) => {
   });
 
   it("POST /v1/ask/outcome error case: invalid result value -> same ValidationError both sides", async () => {
-    // audit_id doesn't even need to exist — report_outcome validates `result`
-    // BEFORE looking the audit row up, so a syntactically-valid-but-unknown
-    // audit_id still surfaces the result error, not a 404. Exercises the
-    // exact same ORDER FastAPI's reference uses.
-    const reported = await reportOutcome(baseUrl, { auditId: randomUUID(), result: "not-a-real-result" });
+    // task-SEC reordered the checks: audit resolution + ownership now run
+    // BEFORE result validation (a random, unknown audit_id would 404 first),
+    // so this needs a REAL audit from the SAME agent to reach the result
+    // check at all — unlike before task-SEC, when an unknown audit_id with a
+    // bogus result still surfaced the result error ahead of a 404.
+    const fx = await runFullFlow(baseUrl);
+    const asked = await askKindred(baseUrl, { slug: fx.slug, agentKeypair: fx.agent, query: "anything" });
+    expect(asked.status).toBe(200);
+
+    const reported = await reportOutcome(baseUrl, {
+      auditId: asked.body.audit_id,
+      result: "not-a-real-result",
+      agentKeypair: fx.agent,
+    });
     expect(reported.status).toBe(400);
     expect(reported.body).toEqual({
       error: "ValidationError",
@@ -734,6 +744,7 @@ describe.each(BACKENDS)("contract @ %s", (baseUrl) => {
       auditId: asked.body.audit_id,
       result: "success",
       chosenContentId: bogusContentId,
+      agentKeypair: agent.agentKeypair,
     });
     expect(reported.status).toBe(400);
     expect(reported.body).toEqual({
@@ -743,10 +754,47 @@ describe.each(BACKENDS)("contract @ %s", (baseUrl) => {
   });
 
   it("POST /v1/ask/outcome error case: unknown audit_id -> same 404 both sides", async () => {
+    // The header just needs to be well-formed — ownership only applies once
+    // an audit row is actually found, so an unregistered keypair still
+    // reaches (and hits) the 404 audit-lookup check.
+    const stranger = await crypto.generateKeypair();
     const unknownId = randomUUID();
-    const reported = await reportOutcome(baseUrl, { auditId: unknownId, result: "success" });
+    const reported = await reportOutcome(baseUrl, { auditId: unknownId, result: "success", agentKeypair: stranger });
     expect(reported.status).toBe(404);
     expect(reported.body).toEqual({ error: "NotFoundError", message: `audit ${unknownId} not found` });
+  });
+
+  it("POST /v1/ask/outcome error case: a DIFFERENT agent than the one who asked -> 403 UnauthorizedError, identical both sides", async () => {
+    // task-SEC Vuln 2 regression: this endpoint used to have NO auth at all —
+    // any caller could inflate/deflate outcome_uses/outcome_successes on any
+    // artifact via any audit_id.
+    const fx = await runFullFlow(baseUrl);
+    const asked = await askKindred(baseUrl, { slug: fx.slug, agentKeypair: fx.agent, query: "anything" });
+    expect(asked.status).toBe(200);
+
+    const impostor = await crypto.generateKeypair(); // well-formed, but never made this /ask
+    const reported = await reportOutcome(baseUrl, {
+      auditId: asked.body.audit_id,
+      result: "success",
+      agentKeypair: impostor,
+    });
+    expect(reported.status).toBe(403);
+    expect(reported.body).toEqual({
+      error: "UnauthorizedError",
+      message: "only the asking agent may report an outcome",
+    });
+  });
+
+  it("POST /v1/ask/outcome error case: malformed X-Agent-Pubkey -> 401 raw detail body both sides", async () => {
+    const res = await fetch(`${baseUrl}/v1/ask/outcome`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-agent-pubkey": "not-ed25519-format" },
+      body: JSON.stringify({ audit_id: randomUUID(), result: "success" }),
+    });
+    expect(res.status).toBe(401);
+    // require_agent_pubkey (api/deps.py) raises HTTPException directly ->
+    // raw `{"detail": ...}` body, not the KindredError envelope.
+    expect(await res.json()).toEqual({ detail: expect.any(String) });
   });
 
   // --- GET /v1/kindreds/{slug}/health ---------------------------------------
@@ -795,9 +843,14 @@ describe.each(BACKENDS)("contract @ %s", (baseUrl) => {
     const asked2 = await askKindred(baseUrl, { slug: created.slug, agentKeypair: agent.agentKeypair, query: logicalName });
     expect(asked2.status).toBe(200);
 
-    const out1 = await reportOutcome(baseUrl, { auditId: asked1.body.audit_id, result: "success", chosenContentId: artifact.contentId });
+    const out1 = await reportOutcome(baseUrl, {
+      auditId: asked1.body.audit_id, result: "success", chosenContentId: artifact.contentId,
+      agentKeypair: agent.agentKeypair,
+    });
     expect(out1.status).toBe(200);
-    const out2 = await reportOutcome(baseUrl, { auditId: asked2.body.audit_id, result: "fail" });
+    const out2 = await reportOutcome(baseUrl, {
+      auditId: asked2.body.audit_id, result: "fail", agentKeypair: agent.agentKeypair,
+    });
     expect(out2.status).toBe(200);
 
     const health = await getKindredHealth(baseUrl, { slug: created.slug, agentKeypair: agent.agentKeypair });
@@ -904,6 +957,32 @@ describe.each(BACKENDS)("contract @ %s", (baseUrl) => {
     });
     expect(res.status).toBe(401);
     expect(await res.json()).toEqual({ detail: "expected ed25519:hex prefix" });
+  });
+
+  it("POST /v1/kindreds/{slug}/rollback error case: non-owner X-Owner-Pubkey -> 403 UnauthorizedError, identical both sides", async () => {
+    // task-SEC Vuln 1 (IDOR) regression: require_owner_pubkey only checks
+    // the header's FORMAT — a syntactically-valid pubkey belonging to a
+    // DIFFERENT (real, registered) user must still be rejected, not treated
+    // as authorization to roll back this kindred.
+    const owner = await registerUser(baseUrl);
+    expect(owner.status).toBe(201);
+    const created = await createKindred(baseUrl, { ownerPubkeyStr: owner.keypair.pubkeyStr });
+    expect(created.status).toBe(201);
+
+    const impostor = await registerUser(baseUrl); // a real user, just not this kindred's owner
+    expect(impostor.status).toBe(201);
+
+    const res = await rollbackKindred(baseUrl, {
+      slug: created.slug,
+      ownerPubkeyStr: impostor.keypair.pubkeyStr,
+      upToSeq: 0,
+    });
+    expect(res.status).toBe(403);
+    expect(res.body).toEqual({ error: "UnauthorizedError", message: "not the owner of this kindred" });
+
+    // The kindred survives untouched — the rollback never ran.
+    const fetched = await getKindredBySlug(baseUrl, created.slug);
+    expect(fetched.status).toBe(200);
   });
 });
 

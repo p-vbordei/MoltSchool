@@ -2,24 +2,26 @@
 // state up to a given event seq.
 //
 // Mirrors backend/src/kindred/api/routers/rollback.py + services/rollback.py::
-// rollback_to verbatim, in order:
-//   1. parse X-Owner-Pubkey (401 raw detail on malformed/missing header —
-//      api/deps.py::require_owner_pubkey only validates the HEADER FORMAT;
-//      it does not check the pubkey actually owns this kindred — "dev-mode
-//      auth" per its own docstring, and rollback.py discards the parsed
-//      value entirely (`_: bytes = Depends(...)`). Reproduced as-is, not
-//      "fixed" — this port targets the reference's actual behavior.
+// rollback_to, in order:
+//   1. parse X-Owner-Pubkey (422 missing / 401 malformed).
 //   2. resolve kindred by slug (404).
-//   3. revert every event with seq > up_to_seq, NEWEST FIRST: v0 handles
+//   3. resolve the kindred's owner (kindreds.created_by -> users row) and
+//      require the caller's pubkey matches theirs (403 UnauthorizedError) —
+//      task-SEC fix: api/deps.py::require_owner_pubkey only validates the
+//      HEADER FORMAT, it never checked the pubkey actually owns this
+//      kindred (an IDOR — any well-formed pubkey could roll back ANY
+//      kindred). Previously reproduced verbatim (`void ownerPubkey`); now
+//      fixed on both backends.
+//   4. revert every event with seq > up_to_seq, NEWEST FIRST: v0 handles
 //      artifact_uploaded / artifact_blessed / member_joined (member_left is
 //      idempotent-no-op-on-replay); any other event_type (e.g.
 //      outcome_reported) is deleted with no state undo — same gap as the
 //      Python reference.
 import { Hono } from "hono";
 import type { Env } from "../index.js";
-import { getSql, rowToKindred, rowToEvent, byteaHex } from "../db.js";
-import { hexToBytes } from "../crypto.js";
-import { NotFoundError } from "../errors.js";
+import { getSql, rowToKindred, rowToEvent, rowToUser, byteaHex } from "../db.js";
+import { hexToBytes, bytesToHex } from "../crypto.js";
+import { NotFoundError, UnauthorizedError } from "../errors.js";
 import { ownerPubkeyOrUnauthorized } from "./kindreds.js";
 
 export function mountRollback() {
@@ -31,7 +33,6 @@ export function mountRollback() {
 
     const ownerPubkey = ownerPubkeyOrUnauthorized(c);
     if (ownerPubkey instanceof Response) return ownerPubkey;
-    void ownerPubkey; // parsed for header-format validation only, same as rollback.py's discarded `_`
 
     const slug = c.req.param("slug");
     const sql = getSql(c.env);
@@ -39,6 +40,13 @@ export function mountRollback() {
     const kRows = await sql`select * from kindreds where slug = ${slug} limit 1`;
     if (kRows.length === 0) throw new NotFoundError(`kindred not found: ${slug}`);
     const k = rowToKindred(kRows[0]);
+
+    const ownerRows = await sql`select * from users where id = ${k.createdBy} limit 1`;
+    if (ownerRows.length === 0) throw new NotFoundError(`user not found: ${k.createdBy}`);
+    const owner = rowToUser(ownerRows[0]);
+    if (bytesToHex(owner.pubkey) !== bytesToHex(ownerPubkey)) {
+      throw new UnauthorizedError("not the owner of this kindred");
+    }
 
     const eventRows = await sql`
       select * from events where kindred_id = ${k.id} and seq > ${upToSeq} order by seq desc

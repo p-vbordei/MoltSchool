@@ -29,6 +29,18 @@ SUCCESS_RESULTS: frozenset[str] = frozenset(
 )
 
 
+async def get_audit(session: AsyncSession, audit_id: UUID) -> AuditLog:
+    """Fetch an audit row or raise NotFoundError — shared by report_outcome
+    and the router's pre-validation ownership check (routers/outcomes.py),
+    so both agree on the exact same 404 condition/message."""
+    audit = (
+        await session.execute(select(AuditLog).where(AuditLog.id == audit_id))
+    ).scalar_one_or_none()
+    if audit is None:
+        raise NotFoundError(f"audit {audit_id} not found")
+    return audit
+
+
 async def report_outcome(
     session: AsyncSession, *, audit_id: UUID, result: str | OutcomeResult,
     notes: str = "", chosen_content_id: str | None = None,
@@ -44,11 +56,7 @@ async def report_outcome(
     except ValueError as e:
         raise ValidationError(f"invalid outcome result: {result!r}") from e
 
-    audit = (
-        await session.execute(select(AuditLog).where(AuditLog.id == audit_id))
-    ).scalar_one_or_none()
-    if audit is None:
-        raise NotFoundError(f"audit {audit_id} not found")
+    audit = await get_audit(session, audit_id)
 
     cids: list[str] = list(audit.payload.get("artifact_ids_returned", []) or [])
 

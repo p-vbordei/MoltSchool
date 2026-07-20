@@ -1,0 +1,166 @@
+// HTTP contract-test harness — the drift guard between backend implementations.
+//
+// Design: `describe.each(BACKENDS)` runs the identical suite of assertions against
+// every base URL. Each assertion is written once, against a fixed *expected shape*
+// (using vitest's asymmetric matchers — `expect.stringMatching(UUID_RE)` etc. — for
+// server-generated values like ids/timestamps/tokens that legitimately differ per
+// backend/run, and exact values for everything the test itself supplied). Because
+// every backend in BACKENDS is required to satisfy that same shape, this is
+// equivalent to diffing the backends' responses against each other: if backend A's
+// response matches the shape and backend B's does too, A and B agree by transitivity.
+// This is deliberately simpler than accumulating and pairwise-diffing live response
+// bodies across describe blocks, and it costs nothing today with a single backend —
+// once backend-workers is added to BACKENDS, the exact same assertions start
+// catching real drift.
+import { describe, expect, it } from "vitest";
+import * as crypto from "./crypto.js";
+import {
+  buildArtifact,
+  createKindred,
+  getKindredBySlug,
+  getUserByPubkey,
+  listArtifacts,
+  registerUser,
+  runFullFlow,
+  uniqueSuffix,
+  uploadArtifact,
+} from "./fixtures.js";
+
+const BACKENDS = (process.env.BACKENDS ?? "")
+  .split(",")
+  .map((s) => s.trim())
+  .filter(Boolean);
+
+if (BACKENDS.length === 0) {
+  throw new Error(
+    "Set BACKENDS to a comma-separated list of base URLs, e.g. BACKENDS=http://127.0.0.1:8000",
+  );
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+// Loose ISO-8601 prefix: the two backends may format the offset differently
+// (Python's `.isoformat()` emits "+00:00", JS `Date#toISOString()` emits "Z") —
+// shape, not exact string, is what's being asserted.
+const ISO_TS_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/;
+
+const aUuid = () => expect.stringMatching(UUID_RE);
+const aTimestamp = () => expect.stringMatching(ISO_TS_RE);
+
+describe.each(BACKENDS)("contract @ %s", (baseUrl) => {
+  it("GET /healthz", async () => {
+    const res = await fetch(`${baseUrl}/healthz`);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ status: "ok" });
+  });
+
+  it("POST /v1/users + GET /v1/users/by-pubkey/{pubkey}", async () => {
+    const email = `contract-${uniqueSuffix()}@example.test`;
+    const created = await registerUser(baseUrl, { email, displayName: "Ada Lovelace" });
+    expect(created.status).toBe(201);
+    expect(created.body).toEqual({
+      id: aUuid(),
+      email,
+      display_name: "Ada Lovelace",
+      pubkey: created.keypair.pubkeyStr,
+    });
+
+    const fetched = await getUserByPubkey(baseUrl, created.keypair.pubkeyStr);
+    expect(fetched.status).toBe(200);
+    expect(fetched.body).toEqual(created.body);
+    // Same row, not just the same shape.
+    expect(fetched.body.id).toBe(created.body.id);
+  });
+
+  it("POST /v1/kindreds + GET /v1/kindreds/{slug}", async () => {
+    const owner = await registerUser(baseUrl);
+    expect(owner.status).toBe(201);
+    const slug = `contract-${uniqueSuffix()}`;
+
+    const created = await createKindred(baseUrl, {
+      ownerPubkeyStr: owner.keypair.pubkeyStr,
+      slug,
+      displayName: "Contract Kindred",
+      description: "created by the contract-test harness",
+      blessThreshold: 3,
+      isPublic: false,
+    });
+    expect(created.status).toBe(201);
+    expect(created.body).toEqual({
+      id: aUuid(),
+      slug,
+      display_name: "Contract Kindred",
+      description: "created by the contract-test harness",
+      bless_threshold: 3,
+      is_public: false,
+    });
+
+    const fetched = await getKindredBySlug(baseUrl, slug);
+    expect(fetched.status).toBe(200);
+    expect(fetched.body).toEqual(created.body);
+    expect(fetched.body.id).toBe(created.body.id);
+  });
+
+  it("full flow: user -> agent -> kindred -> invite -> join -> artifact upload/list round-trip", async () => {
+    const fx = await runFullFlow(baseUrl);
+
+    // --- agent registration (owner-attested; proves owner-key signing works) ---
+    expect(fx.agentRes.body).toEqual({
+      id: aUuid(),
+      owner_id: fx.userId,
+      pubkey: fx.agent.pubkeyStr,
+      display_name: "bot",
+    });
+
+    // --- invite issuance (owner-signed arbitrary attested blob) ---
+    expect(fx.inviteRes.body).toEqual({
+      token: expect.any(String),
+      expires_at: aTimestamp(),
+      max_uses: 1,
+      uses: 0,
+    });
+    expect(fx.inviteToken.length).toBeGreaterThan(0);
+
+    // --- join (agent-signed accept over {token, agent_pubkey}; proves agent-key
+    // signing works end to end through invite redemption) ---
+    expect(fx.joinRes.body).toEqual({
+      membership_id: aUuid(),
+      kindred_id: fx.kindredId,
+    });
+
+    // --- artifact upload: author_sig is over content_id, which this test computes
+    // locally via the same canonical_json + sha256 the backend uses. A mismatch in
+    // either canonicalization or signing would surface here as a 400/401, not a
+    // silently-wrong content_id. ---
+    const artifact = buildArtifact({ kindredId: fx.kindredId, logicalName: `step-${uniqueSuffix()}` });
+    const uploaded = await uploadArtifact(baseUrl, {
+      slug: fx.slug,
+      authorKeypair: fx.agent,
+      artifact,
+    });
+    expect(uploaded.status).toBe(201);
+    expect(uploaded.body).toEqual({
+      content_id: artifact.contentId,
+      type: "routine",
+      logical_name: artifact.metadata.logical_name,
+      tier: "peer-shared", // 0 blessings < bless_threshold 2 (fixtures.ts default)
+      valid_from: aTimestamp(),
+      valid_until: aTimestamp(),
+      outcome_uses: 0,
+      outcome_successes: 0,
+      blessings_count: 0,
+      bless_threshold: 2,
+    });
+    // Locally-recomputed content_id must match the backend's independently-computed
+    // one exactly — sanity check on crypto.ts's canonicalization, not just its shape.
+    expect(uploaded.body.content_id).toBe(crypto.computeContentId(artifact.metadata));
+
+    // Uploading the identical envelope again is idempotent (content-addressed).
+    const reuploaded = await uploadArtifact(baseUrl, { slug: fx.slug, authorKeypair: fx.agent, artifact });
+    expect(reuploaded.status).toBe(201);
+    expect(reuploaded.body).toEqual(uploaded.body);
+
+    const listed = await listArtifacts(baseUrl, fx.slug);
+    expect(listed.status).toBe(200);
+    expect(listed.body).toEqual([uploaded.body]);
+  });
+});

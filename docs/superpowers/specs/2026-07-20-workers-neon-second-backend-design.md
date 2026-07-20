@@ -59,8 +59,9 @@ Hono app on Workers. Mirrors the FastAPI route surface 1:1.
 | DB access          | SQLAlchemy async + asyncpg      | `@neondatabase/serverless` (HTTP), raw SQL     |
 | Query style        | ORM                             | Parameterized tagged-template SQL (no ORM)     |
 | Object store       | `artifact_bodies` BYTEA         | Same table, raw SQL                            |
-| Embeddings         | OpenAI `text-embedding-3-small` | Same, via `fetch`                              |
-| Vector search      | cosine in Python, top-k         | cosine in TS, top-k (same algorithm)           |
+| Retrieval scoring  | lexical, integer-only, in app code | same algorithm, same golden vectors        |
+| Top-k / expiry / shadow | pure function over scored rows | pure function over scored rows (same algorithm) |
+| Embeddings (opt-in) | OpenAI `text-embedding-3-small` | Same, via `fetch`                             |
 | Signing            | PyNaCl ed25519                  | `@noble/ed25519` (already a web dep)           |
 | Rate limiting      | in-app counters                 | Workers Rate Limiting binding                  |
 | Config/secrets     | env vars                        | Workers vars + secrets (`wrangler`)            |
@@ -71,11 +72,40 @@ would conflict. The Workers side only reads/writes existing tables, so
 parameterized raw SQL over the Neon driver is both the least code and
 the correct call. Types are hand-written interfaces matching the tables.
 
-**Embeddings compatibility.** `artifact.embedding` is a JSON column
-(`list[float]`). The Workers side reads it as JSON and runs the same
-cosine + top-k the librarian does, including the expiry / shadow-count
-filter. Same OpenAI model, so vectors are comparable across both
-backends writing to the same DB.
+**Retrieval: lexical scoring by default, embeddings opt-in.** The default
+retrieval path needs no AI and costs nothing. Scoring is a deterministic,
+**integer-only** lexical match computed in application code over a plain
+`SELECT` — deliberately NOT Postgres full-text search, because it must run
+identically on SQLite (the Python suite is SQLite in-memory; no Postgres or
+docker in the dev environment) and on Postgres/Neon in production. At <1000
+artifacts per kindred a full scan is fine — it is exactly what the cosine path
+already did.
+
+Algorithm (identical in both languages, pinned by shared golden vectors):
+NFKC → lowercase → tokens via `\w+` (Python) / `/[\p{L}\p{N}_]+/gu` (TS — JS
+`\w` is ASCII-only and would silently diverge). Per distinct query token, add
+the highest field weight it appears in: `logical_name` 3, `tags` 2, body
+(first 1024 bytes) 1. Sort by score DESC, then `content_id` ASC as a
+deterministic tiebreak. Zero-score artifacts are excluded.
+
+Integer-only is deliberate: floats caused every confirmed cross-language
+canonicalization divergence in this repo (see the parity findings), so an
+integer score cannot diverge.
+
+Retrieval is split in two:
+1. **Scoring** — swappable (lexical by default, embedding-cosine opt-in).
+2. **Top-k + validity filter + expired-shadow count** — a pure function over
+   already-scored rows, identical in both languages, unit-testable everywhere.
+   The subtle semantics live here and stay testable without a database.
+
+`embedding_provider` is the seam: default `lexical` (no AI, no cost); set it to
+`openai` to switch scoring to embedding cosine. The `artifact.embedding` JSON
+column and the `EmbeddingProvider` protocol stay in place for that opt-in path
+— nothing is deleted, it is simply no longer the default.
+
+Artifacts also carry `body_content_id` (added by Alembic `0009`) so retrieval
+can fetch the body text for scoring; rows predating that migration score from
+`logical_name` + `tags` only until re-uploaded (graceful, not a failure).
 
 **Signing compatibility.** Both backends load the same facilitator
 ed25519 key (hex). Same key + same canonicalization → identical

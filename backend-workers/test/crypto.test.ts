@@ -37,6 +37,46 @@ describe("content id", () => {
   });
 });
 
+describe("canonicalization hardening (H1)", () => {
+  it("canonicalJson rejects NaN (A3)", () => {
+    expect(() => canonicalJson({ score: NaN })).toThrow();
+  });
+
+  it("canonicalJson rejects Infinity / -Infinity", () => {
+    expect(() => canonicalJson({ score: Infinity })).toThrow();
+    expect(() => canonicalJson({ score: -Infinity })).toThrow();
+  });
+
+  it("canonicalJson rejects integers with magnitude > 2^53 (A4)", () => {
+    expect(() => canonicalJson({ nonce: 9007199254740993 })).toThrow();
+  });
+
+  it("canonicalJson still serializes finite non-integer floats (audit path)", () => {
+    const out = dec.decode(canonicalJson({ score: 0.8 }));
+    expect(out).toBe('{"score":0.8}');
+  });
+
+  it("canonicalJson sorts object keys by Unicode code point (B1)", () => {
+    const obj: Record<string, number> = {};
+    obj["\u{10000}"] = 2;
+    obj["￿"] = 1;
+    const out = dec.decode(canonicalJson(obj));
+    expect(out).toBe('{"￿":1,"\u{10000}":2}');
+  });
+
+  it("canonicalJson rejects a lone (unpaired) high surrogate (B2)", () => {
+    expect(() => canonicalJson({ text: "\uD800" })).toThrow();
+  });
+
+  it("computeContentId rejects non-integer floats (A1)", () => {
+    expect(() => computeContentId({ weight: 1.5 })).toThrow();
+  });
+
+  it("computeContentId still accepts integers, bools, strings, arrays, nested payloads", () => {
+    expect(() => computeContentId({ a: 1, b: true, c: "x", d: [1, 2], e: { f: 3 } })).not.toThrow();
+  });
+});
+
 describe("pubkey format", () => {
   it("round-trips ed25519:hex", () => {
     const hex = "00".repeat(32);

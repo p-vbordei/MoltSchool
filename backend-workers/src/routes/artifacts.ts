@@ -10,7 +10,15 @@
 import { Hono } from "hono";
 import type { Env } from "../index.js";
 import { getSql, rowToArtifact, rowToKindred, byteaHex, type ArtifactRow } from "../db.js";
-import { strToPubkey, hexToBytes, bytesToHex, verify, computeContentId, base64Decode } from "../crypto.js";
+import {
+  strToPubkey,
+  hexToBytes,
+  bytesToHex,
+  verify,
+  computeContentId,
+  base64Decode,
+  rejectHugeIntLiterals,
+} from "../crypto.js";
 import { ConflictError, NotFoundError, SignatureError, ValidationError } from "../errors.js";
 import { appendEvent } from "../audit.js";
 
@@ -137,7 +145,11 @@ export function mountArtifacts() {
   // POST /:slug/artifacts — routers/artifacts.py::upload + services/artifacts.py::upload_artifact.
   router.post("/:slug/artifacts", async (c) => {
     const slug = c.req.param("slug");
-    const req = await c.req.json();
+    // Raw text captured (not c.req.json()) so rejectHugeIntLiterals below can
+    // inspect it before JSON.parse silently rounds an oversized integer
+    // literal in `metadata` — see that function's doc comment in crypto.ts.
+    const rawText = await c.req.text();
+    const req = JSON.parse(rawText);
     const sql = getSql(c.env);
 
     // Router order: kindred lookup, then body_b64/author_pubkey/author_sig
@@ -164,7 +176,12 @@ export function mountArtifacts() {
     }
     // 3. per-type body/metadata rules.
     validateTypeSpecific(metadata, body);
-    // 4. content_id is the CANONICAL-JSON hash of metadata.
+    // 4. content_id is the CANONICAL-JSON hash of metadata. task-SEC2 fix:
+    // scan the raw request text for an out-of-range integer literal ANYWHERE
+    // in metadata before computeContentId runs — see rejectHugeIntLiterals's
+    // doc comment (crypto.ts) for why this can't check the already-parsed
+    // `metadata` object.
+    rejectHugeIntLiterals(rawText);
     const cid = computeContentId(metadata);
     // 5. author signs the content_id STRING's UTF-8 bytes, not the metadata object.
     if (!(await verify(authorPubkey, new TextEncoder().encode(cid), authorSig))) {

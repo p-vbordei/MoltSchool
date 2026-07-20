@@ -21,7 +21,14 @@ import { Hono, type Context } from "hono";
 import type { Env } from "../index.js";
 import { getSql, rowToKindred, byteaHex } from "../db.js";
 import { hexToBytes, verify, sign, canonicalJson, tokenUrlsafe, base64Decode } from "../crypto.js";
-import { ConflictError, NotFoundError, SignatureError, ValidationError } from "../errors.js";
+import {
+  boundedIntOrValidationError,
+  ConflictError,
+  NotFoundError,
+  SignatureError,
+  UnauthorizedError,
+  ValidationError,
+} from "../errors.js";
 import { appendEvent } from "../audit.js";
 
 // Reserved to prevent day-one impersonation of first-party/trust-authority
@@ -90,6 +97,20 @@ export function mountKindreds() {
     const body = await c.req.json();
     const sql = getSql(c.env);
 
+    // task-SEC2 fix: CreateKindredReq.bless_threshold is `Field(ge=1, le=100,
+    // default=2)` on the Python side — pydantic validates this as part of
+    // FastAPI's request-parsing phase, BEFORE the route body (owner lookup,
+    // slug checks, ...) ever runs, ground-truthed against a live FastAPI
+    // instance: an out-of-range/non-numeric value 422s even when the owner
+    // pubkey doesn't resolve to a real user. Validated here, in the same
+    // position, for the same reason.
+    let blessThreshold = 2;
+    if (body.bless_threshold !== undefined) {
+      const result = boundedIntOrValidationError(body.bless_threshold, "bless_threshold", { ge: 1, le: 100 });
+      if (result instanceof Response) return result;
+      blessThreshold = result;
+    }
+
     // Router order: owner lookup happens BEFORE create_kindred's slug checks.
     const ownerRows = await sql`select id from users where pubkey = ${byteaHex(ownerPubkey)} limit 1`;
     if (ownerRows.length === 0) throw new NotFoundError("user not found by pubkey");
@@ -106,7 +127,6 @@ export function mountKindreds() {
     const id = crypto.randomUUID();
     const displayName = body.display_name;
     const description = body.description ?? "";
-    const blessThreshold = body.bless_threshold ?? 2;
     const isPublic = body.is_public ?? false;
     await sql`
       insert into kindreds (id, slug, display_name, description, created_by, bless_threshold, is_public, created_at)
@@ -202,6 +222,16 @@ export function mountKindreds() {
     const ownerRows = await sql`select id from users where pubkey = ${byteaHex(ownerPubkey)} limit 1`;
     if (ownerRows.length === 0) throw new NotFoundError("user not found by pubkey");
     const ownerId = ownerRows[0].id;
+
+    // task-SEC2 fix: ownerPubkeyOrUnauthorized only validates the header's
+    // FORMAT — it never checked the caller actually owns THIS kindred (an
+    // IDOR: any registered user's own pubkey could mint a working invite for
+    // ANY kindred's slug, since the signature check below verifies
+    // issuer_sig against issuer_pubkey and the attacker supplies both).
+    // Mirrors routes/rollback.ts's fix.
+    if (k.createdBy !== ownerId) {
+      throw new UnauthorizedError("not the owner of this kindred");
+    }
 
     const token = tokenUrlsafe(32);
     const expiresInDays = body.expires_in_days ?? 7;

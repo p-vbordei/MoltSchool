@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from kindred.api.deps import db_session, require_owner_pubkey
 from kindred.api.schemas.invites import InviteOut, IssueInviteReq
+from kindred.errors import UnauthorizedError
 from kindred.services.invites import issue_invite
 from kindred.services.kindreds import get_kindred_by_slug
 from kindred.services.users import get_user_by_pubkey
@@ -23,6 +24,14 @@ async def issue(
 ):
     k = await get_kindred_by_slug(session, slug)
     owner = await get_user_by_pubkey(session, owner_pubkey)
+    # task-SEC2 fix: require_owner_pubkey only validates the header's FORMAT —
+    # it never checked the caller actually owns THIS kindred (an IDOR: any
+    # registered user's own pubkey could mint a working invite for ANY
+    # kindred's slug, since issue_invite verifies issuer_sig against
+    # issuer_pubkey and the attacker supplies both). Mirrors routers/
+    # rollback.py's fix.
+    if k.created_by != owner.id:
+        raise UnauthorizedError("not the owner of this kindred")
     token = secrets.token_urlsafe(32)
     inv = await issue_invite(
         session,

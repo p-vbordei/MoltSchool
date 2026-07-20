@@ -23,26 +23,34 @@ function codePointCompare(a: string, b: string): number {
 const LONE_SURROGATE_RE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
 
 // Deterministic JSON: sorted keys recursively, no whitespace, UTF-8, no ascii escape.
+//
+// task-SEC2 fix: error messages below now spell the PYTHON function name
+// ("canonical_json:") rather than this file's own name ("canonicalize:") —
+// backend/src/kindred/crypto/canonical.py's `canonical_json` is what a
+// caller actually invoked (canonicalJson(), just below), so its message is
+// what both backends must render identically. Was "canonicalize:" — the
+// contract only asserted `{error, message: expect.any(String)}` for these
+// paths, so the divergence went unnoticed until compared byte-for-byte.
 function canonicalize(obj: unknown): string {
   if (typeof obj === "number" && !Number.isFinite(obj)) {
-    throw new ValidationError("canonicalize: NaN/Infinity are not representable");
+    throw new ValidationError("canonical_json: NaN/Infinity are not representable");
   }
   if (
     typeof obj === "number" &&
     Number.isInteger(obj) &&
     Math.abs(obj) > 2 ** 53
   ) {
-    throw new ValidationError("canonicalize: integer magnitude exceeds 2^53");
+    throw new ValidationError("canonical_json: integer magnitude exceeds 2^53");
   }
   if (typeof obj === "string" && LONE_SURROGATE_RE.test(obj)) {
-    throw new ValidationError("canonicalize: string contains a lone surrogate");
+    throw new ValidationError("canonical_json: string contains a lone surrogate");
   }
   if (obj === null || typeof obj !== "object") return JSON.stringify(obj);
   if (Array.isArray(obj)) return "[" + obj.map(canonicalize).join(",") + "]";
   const keys = Object.keys(obj as Record<string, unknown>).sort(codePointCompare);
   return "{" + keys.map((k) => {
     if (LONE_SURROGATE_RE.test(k)) {
-      throw new ValidationError("canonicalize: string contains a lone surrogate");
+      throw new ValidationError("canonical_json: string contains a lone surrogate");
     }
     return JSON.stringify(k) + ":" + canonicalize((obj as Record<string, unknown>)[k]);
   }).join(",") + "}";
@@ -52,13 +60,60 @@ export function canonicalJson(obj: unknown): Uint8Array {
   return utf8ToBytes(canonicalize(obj));
 }
 
+// task-SEC2 fix: `canonicalize()`'s own `Math.abs(obj) > 2**53` guard above
+// can never see a huge integer coming from an HTTP request body — the
+// standard `JSON.parse` that `c.req.json()` uses under the hood already
+// rounds any integer literal past 2^53 to the nearest representable double
+// BEFORE our code ever runs (e.g. the wire literal `9007199254740993`
+// silently becomes `9007199254740992`, which then passes the `> 2**53`
+// check with room to spare). Python's `json.loads` has arbitrary-precision
+// ints and loses nothing, so `canonical_json`'s own guard genuinely fires
+// there for the exact literal the client sent — the two backends can only
+// agree if the TS side inspects the RAW REQUEST TEXT for an oversized
+// integer literal before handing it to `JSON.parse` at all.
+//
+// Scoped to the two call sites that run arbitrary CLIENT-supplied JSON
+// through canonicalJson/computeContentId (artifacts.ts's `metadata`,
+// users.ts's `scope`) rather than applied to every request body: other
+// fields elsewhere (e.g. rollback's `up_to_seq`) are plain ints Python never
+// runs through canonical_json, so a blanket guard would reject requests
+// FastAPI happily accepts — the opposite of the goal here.
+//
+// Masks out quoted string contents (so a huge digit string like a hex
+// pubkey never false-positives) then scans what's left for bare integer
+// literals — BigInt comparison keeps this exact, unlike parsing the token
+// back into a `number`, which would just reintroduce the same precision
+// loss this function exists to catch.
+const JSON_STRING_TOKEN_RE = /"(?:[^"\\]|\\.)*"/g;
+const JSON_NUMBER_TOKEN_RE = /-?\d+(\.\d+)?([eE][+-]?\d+)?/g;
+const MAX_SAFE_MAGNITUDE = 9007199254740992n; // 2**53, matches canonical.py's _MAX_SAFE_INT
+
+export function rejectHugeIntLiterals(rawBody: string): void {
+  const masked = rawBody.replace(JSON_STRING_TOKEN_RE, (m) => `"${"_".repeat(m.length - 2)}"`);
+  JSON_NUMBER_TOKEN_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = JSON_NUMBER_TOKEN_RE.exec(masked))) {
+    if (m[1] || m[2]) continue; // has a decimal point or exponent -> not a bare integer literal
+    const token = m[0];
+    const digits = token.startsWith("-") ? token.slice(1) : token;
+    if (BigInt(digits) > MAX_SAFE_MAGNITUDE) {
+      throw new ValidationError("canonical_json: integer magnitude exceeds 2^53");
+    }
+  }
+}
+
 // Recursively reject any non-integer number (bools/ints/strings/arrays/nested
 // objects pass through). Used only by computeContentId — the cross-backend
 // critical path — so payloads are integer-only and cannot diverge on float
 // formatting between JS and Python.
+//
+// task-SEC2 fix: message now spells the Python name ("compute_content_id:"),
+// matching content_id.py::compute_content_id's own message — was
+// "computeContentId:" (this file's name), a byte-for-byte mismatch the
+// contract only caught once asserted exactly rather than shape-only.
 function assertIntegerOnly(v: unknown): void {
   if (typeof v === "number" && !Number.isInteger(v)) {
-    throw new ValidationError("computeContentId: non-integer numbers are not allowed");
+    throw new ValidationError("compute_content_id: non-integer numbers are not allowed");
   }
   if (Array.isArray(v)) {
     for (const item of v) assertIntegerOnly(item);

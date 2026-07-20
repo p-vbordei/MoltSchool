@@ -315,6 +315,67 @@ describe.each(BACKENDS)("contract @ %s", (baseUrl) => {
     expect(await res.json()).toEqual({ detail: "expected ed25519:hex prefix" });
   });
 
+  it("POST /v1/kindreds error case: bless_threshold out of range / non-numeric -> same 422 pydantic-shaped body both sides", async () => {
+    // task-SEC2 Critical 2 regression: Workers used to take `bless_threshold`
+    // straight off the body with no bound check at all, while FastAPI enforces
+    // `Field(ge=1, le=100)` — a forged 0 used to 201 here and flip EVERY
+    // artifact in the kindred to class-blessed with zero blessings (tierFor's
+    // `blessingsCount >= blessThreshold` -> `0 >= 0`).
+    const owner = await registerUser(baseUrl);
+    expect(owner.status).toBe(201);
+
+    const tooLow = await createKindred(baseUrl, { ownerPubkeyStr: owner.keypair.pubkeyStr, blessThreshold: 0 });
+    expect(tooLow.status).toBe(422);
+    expect(tooLow.body).toEqual({
+      detail: [
+        { type: "greater_than_equal", loc: ["body", "bless_threshold"], msg: "Input should be greater than or equal to 1", input: 0, ctx: { ge: 1 } },
+      ],
+    });
+
+    const tooHigh = await createKindred(baseUrl, { ownerPubkeyStr: owner.keypair.pubkeyStr, blessThreshold: 101 });
+    expect(tooHigh.status).toBe(422);
+    expect(tooHigh.body).toEqual({
+      detail: [
+        { type: "less_than_equal", loc: ["body", "bless_threshold"], msg: "Input should be less than or equal to 100", input: 101, ctx: { le: 100 } },
+      ],
+    });
+
+    const nonNumeric = await fetch(`${baseUrl}/v1/kindreds`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-owner-pubkey": owner.keypair.pubkeyStr },
+      body: JSON.stringify({ slug: `contract-${uniqueSuffix()}`, display_name: "x", bless_threshold: "abc" }),
+    });
+    expect(nonNumeric.status).toBe(422);
+    expect(await nonNumeric.json()).toEqual({
+      detail: [
+        { type: "int_parsing", loc: ["body", "bless_threshold"], msg: "Input should be a valid integer, unable to parse string as an integer", input: "abc" },
+      ],
+    });
+  });
+
+  it("POST /v1/kindreds/{slug}/invites error case: non-owner X-Owner-Pubkey -> 403 UnauthorizedError, identical both sides", async () => {
+    // task-SEC2 Critical 1 (IDOR) regression: issue_invite/issueInvite only
+    // verifies issuer_sig against issuer_pubkey — since the attacker supplies
+    // BOTH, a syntactically-valid pubkey belonging to a DIFFERENT (real,
+    // registered) user used to mint a working invite for a kindred it
+    // doesn't own, letting anyone join (and read) a private kindred.
+    const owner = await registerUser(baseUrl);
+    expect(owner.status).toBe(201);
+    const created = await createKindred(baseUrl, { ownerPubkeyStr: owner.keypair.pubkeyStr, isPublic: false });
+    expect(created.status).toBe(201);
+
+    const impostor = await registerUser(baseUrl); // a real user, just not this kindred's owner
+    expect(impostor.status).toBe(201);
+
+    const forged = await issueInvite(baseUrl, {
+      slug: created.slug,
+      kindredId: created.body.id,
+      ownerKeypair: impostor.keypair,
+    });
+    expect(forged.status).toBe(403);
+    expect(forged.body).toEqual({ error: "UnauthorizedError", message: "not the owner of this kindred" });
+  });
+
   it("POST /v1/join error case: expired invite -> same ValidationError both sides", async () => {
     const owner = await registerUser(baseUrl);
     expect(owner.status).toBe(201);
@@ -422,6 +483,65 @@ describe.each(BACKENDS)("contract @ %s", (baseUrl) => {
     expect(res.body).toEqual({
       error: "ValidationError",
       message: "repo_ref: commit_sha must be a 40-char lowercase hex string",
+    });
+  });
+
+  it("POST /v1/kindreds/{slug}/artifacts error case: non-integer float in metadata -> same ValidationError message both sides", async () => {
+    // task-SEC2 Important 3 regression: backend-workers used to raise
+    // "computeContentId: non-integer numbers are not allowed" here (this
+    // file's own name) while backend raises "compute_content_id: ..." (the
+    // Python function's name) — same error name, same 400, different
+    // message, violating the contract's byte-identical-body promise.
+    // A well-formed-but-wrong author_sig is fine: compute_content_id raises
+    // before upload_artifact ever reaches the signature check.
+    const fx = await runFullFlow(baseUrl);
+    const artifact = buildArtifact({ kindredId: fx.kindredId, logicalName: `float-meta-${uniqueSuffix()}` });
+    const badMetadata = { ...artifact.metadata, custom_score: 1.5 };
+    const res = await fetch(`${baseUrl}/v1/kindreds/${fx.slug}/artifacts`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        metadata: badMetadata,
+        body_b64: Buffer.from(artifact.bodyBytes).toString("base64"),
+        author_pubkey: fx.agent.pubkeyStr,
+        author_sig: "00".repeat(64),
+      }),
+    });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({
+      error: "ValidationError",
+      message: "compute_content_id: non-integer numbers are not allowed",
+    });
+  });
+
+  it("POST /v1/kindreds/{slug}/artifacts error case: integer magnitude >2^53 in metadata -> same ValidationError both sides (was 400 vs 201)", async () => {
+    // task-SEC2 Important 3 regression: Python's json module has
+    // arbitrary-precision ints, so canonical_json's own `abs(obj) > 2**53`
+    // guard genuinely fires for the exact wire literal. JS's JSON.parse
+    // silently rounds `9007199254740993` to `9007199254740992` (== 2**53
+    // exactly) BEFORE any validation code runs, so the un-patched Workers
+    // route accepted (201) what FastAPI rejects (400) — a real accept/reject
+    // divergence, not just a message mismatch. The literal is spliced into
+    // the raw JSON text directly (not built via a JS number) since a JS
+    // number literal for 2**53+1 already loses the same precision at parse
+    // time, in the TEST itself.
+    const fx = await runFullFlow(baseUrl);
+    const artifact = buildArtifact({ kindredId: fx.kindredId, logicalName: `huge-int-meta-${uniqueSuffix()}` });
+    const rawBody = JSON.stringify({
+      metadata: { ...artifact.metadata, nonce: 0 },
+      body_b64: Buffer.from(artifact.bodyBytes).toString("base64"),
+      author_pubkey: fx.agent.pubkeyStr,
+      author_sig: "00".repeat(64),
+    }).replace('"nonce":0', '"nonce":9007199254740993');
+    const res = await fetch(`${baseUrl}/v1/kindreds/${fx.slug}/artifacts`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: rawBody,
+    });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({
+      error: "ValidationError",
+      message: "canonical_json: integer magnitude exceeds 2^53",
     });
   });
 
@@ -647,6 +767,43 @@ describe.each(BACKENDS)("contract @ %s", (baseUrl) => {
       artifacts: [],
       provenance: [],
       blocked_injection: false,
+    });
+  });
+
+  it("POST /v1/kindreds/{slug}/ask error case: k out of range / non-numeric -> same 422 pydantic-shaped body both sides", async () => {
+    // task-SEC2 Critical 2 regression: Workers used to take `k` straight off
+    // the body with no bound check at all, while FastAPI enforces
+    // `Field(ge=1, le=20)` — a negative k silently underflowed Array.slice
+    // (dropping a result), a non-numeric one produced NaN (empty slice), and
+    // an oversized one leaked up to 100 rows past FastAPI's cap.
+    const fx = await runFullFlow(baseUrl);
+
+    const negative = await askKindred(baseUrl, { slug: fx.slug, agentKeypair: fx.agent, query: "anything", k: -1 });
+    expect(negative.status).toBe(422);
+    expect(negative.body).toEqual({
+      detail: [
+        { type: "greater_than_equal", loc: ["body", "k"], msg: "Input should be greater than or equal to 1", input: -1, ctx: { ge: 1 } },
+      ],
+    });
+
+    const tooHigh = await askKindred(baseUrl, { slug: fx.slug, agentKeypair: fx.agent, query: "anything", k: 100 });
+    expect(tooHigh.status).toBe(422);
+    expect(tooHigh.body).toEqual({
+      detail: [
+        { type: "less_than_equal", loc: ["body", "k"], msg: "Input should be less than or equal to 20", input: 100, ctx: { le: 20 } },
+      ],
+    });
+
+    const nonNumeric = await fetch(`${baseUrl}/v1/kindreds/${fx.slug}/ask`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-agent-pubkey": fx.agent.pubkeyStr },
+      body: JSON.stringify({ query: "anything", k: "abc" }),
+    });
+    expect(nonNumeric.status).toBe(422);
+    expect(await nonNumeric.json()).toEqual({
+      detail: [
+        { type: "int_parsing", loc: ["body", "k"], msg: "Input should be a valid integer, unable to parse string as an integer", input: "abc" },
+      ],
     });
   });
 

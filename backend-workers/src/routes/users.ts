@@ -8,7 +8,7 @@
 import { Hono } from "hono";
 import type { Env } from "../index.js";
 import { getSql, rowToUser, byteaHex } from "../db.js";
-import { strToPubkey, pubkeyToStr, canonicalJson, verify, hexToBytes } from "../crypto.js";
+import { strToPubkey, pubkeyToStr, canonicalJson, verify, hexToBytes, rejectHugeIntLiterals } from "../crypto.js";
 import { ConflictError, NotFoundError, SignatureError, ValidationError } from "../errors.js";
 
 // Mirrors Python's `datetime.fromisoformat(x).isoformat()` round-trip that
@@ -97,7 +97,11 @@ export function mountUsers() {
 
   router.post("/:user_id/agents", async (c) => {
     const userId = c.req.param("user_id");
-    const body = await c.req.json();
+    // Raw text captured (not c.req.json()) so rejectHugeIntLiterals below can
+    // inspect it before JSON.parse silently rounds an oversized integer
+    // literal in `scope` — see that function's doc comment in crypto.ts.
+    const rawText = await c.req.text();
+    const body = JSON.parse(rawText);
 
     // Same evaluation order as the Python router: agent_pubkey, expires_at,
     // sig are all decoded (as call arguments) before register_agent() runs —
@@ -120,6 +124,11 @@ export function mountUsers() {
     if (ownerRows.length === 0) throw new NotFoundError(`user not found: ${userId}`);
     const owner = rowToUser(ownerRows[0]);
 
+    // task-SEC2 fix: scan the raw request text for an out-of-range integer
+    // literal ANYWHERE in `scope` before canonicalJson runs — see
+    // rejectHugeIntLiterals's doc comment (crypto.ts) for why this can't
+    // check the already-parsed `body.scope` object.
+    rejectHugeIntLiterals(rawText);
     // Mirrors services/agents.py::register_agent's canonical_json({...}) —
     // note `expires_at` here is the re-serialized form computed above, not
     // body.expires_at verbatim.

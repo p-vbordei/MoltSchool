@@ -24,7 +24,7 @@ import { retrieveTopKLexical } from "../librarian.js";
 import { requireAgentAuthorized, filterByTier } from "../policy.js";
 import { appendAudit } from "../audit.js";
 import { pubkeyToStr } from "../crypto.js";
-import { NotFoundError } from "../errors.js";
+import { boundedIntOrValidationError, NotFoundError } from "../errors.js";
 import { agentPubkeyOrUnauthorized } from "./memberships.js";
 
 // The index signature is required by librarian.ts's `LexicalRow` constraint
@@ -58,7 +58,21 @@ export function mountAsk() {
 
     const slug = c.req.param("slug");
     const req = await c.req.json();
-    const k: number = req.k ?? 5;
+
+    // task-SEC2 fix: AskReq.k is `Field(default=5, ge=1, le=20)` on the
+    // Python side — pydantic validates this before the route body (kindred
+    // lookup, membership check, ...) ever runs, ground-truthed against a
+    // live FastAPI instance: an out-of-range/non-numeric k 422s even against
+    // a nonexistent slug. A negative k used to silently underflow
+    // Array.slice (dropping a result), a non-numeric one to NaN (empty
+    // slice), and an oversized one to leak up to 100 rows past FastAPI's
+    // le=20 cap — validated here, in the same position, for the same reason.
+    let k = 5;
+    if (req.k !== undefined) {
+      const result = boundedIntOrValidationError(req.k, "k", { ge: 1, le: 20 });
+      if (result instanceof Response) return result;
+      k = result;
+    }
     const includePeerShared: boolean = req.include_peer_shared ?? false;
 
     const sql = getSql(c.env);

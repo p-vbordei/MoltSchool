@@ -1,3 +1,5 @@
+import re
+
 from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -12,9 +14,15 @@ class Settings(BaseSettings):
     def _ensure_asyncpg_driver(cls, v: str) -> str:
         # Railway / Heroku / etc. export the sync scheme; SQLAlchemy async needs +asyncpg.
         if v.startswith("postgresql://"):
-            return "postgresql+asyncpg://" + v[len("postgresql://"):]
-        if v.startswith("postgres://"):
-            return "postgresql+asyncpg://" + v[len("postgres://"):]
+            v = "postgresql+asyncpg://" + v[len("postgresql://"):]
+        elif v.startswith("postgres://"):
+            v = "postgresql+asyncpg://" + v[len("postgres://"):]
+        # Managed Postgres (Neon, Railway, Heroku, Supabase) hands out URLs with
+        # libpq's `sslmode=`. asyncpg has no such kwarg and raises
+        # `TypeError: connect() got an unexpected keyword argument 'sslmode'`.
+        # Its equivalent is `ssl=`, which takes the same values.
+        if "+asyncpg://" in v:
+            v = re.sub(r"([?&])sslmode=", r"\1ssl=", v)
         return v
 
     object_store_endpoint: str

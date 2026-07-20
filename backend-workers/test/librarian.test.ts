@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { cosine, retrieveTopK } from "../src/librarian";
+import { cosine, retrieveTopK, retrieveTopKLexical, tokenize } from "../src/librarian";
 
 describe("cosine", () => {
   it("identical vectors → ~1", () => expect(cosine([1, 0], [1, 0])).toBeCloseTo(1));
@@ -79,5 +79,101 @@ describe("retrieveTopK", () => {
     ];
     const r = retrieveTopK(rows, [1, 0], 1, now, false);
     expect(r.scored[0].row).toEqual(rows[0]);
+  });
+});
+
+// --- Lexical scorer (Task F1) ----------------------------------------------
+// Golden vectors below are ported verbatim from
+// backend/tests/unit/test_librarian.py — keep both sides in sync.
+
+describe("tokenize", () => {
+  it("golden vector: NFKC + lowercase + \\p{L}\\p{N}_ tokens (café_x, not \\w)", () => {
+    // Pins the \p{L}\p{N}_ vs \w trap: plain \w is ASCII-only in JS and would
+    // split "café_x" apart (or drop the "é"); this must match Python's
+    // re.findall(r"\w+", text) exactly.
+    expect(tokenize("How do we structure commits? café_x")).toEqual([
+      "how", "do", "we", "structure", "commits", "café_x",
+    ]);
+  });
+});
+
+describe("retrieveTopKLexical", () => {
+  const now = "2026-01-02T00:00:00Z";
+
+  it("golden vector: 3-row fixture, scores 7/3/3, content_id tiebreak", () => {
+    // Same fixture as test_lexical_scoring_golden_vector_and_tiebreak in
+    // backend/tests/unit/test_librarian.py:
+    //   artifact-a:     logicalName + body both hit  → 7 (3+3+1)
+    //   artifact-b-tie: three distinct body-only hits → 3 (1+1+1)
+    //   artifact-c-tie: one logicalName hit            → 3 (3+0+0)
+    // b-tie/c-tie tie on score by construction — content_id ascending must
+    // put artifact-b-tie before artifact-c-tie.
+    const rows = [
+      {
+        contentId: "sha256:artifact-a",
+        validUntil: "2027-01-01T00:00:00Z",
+        logicalName: "postgres-bloat",
+        tags: ["database", "tuning"],
+        bodyText: "VACUUM FULL removes bloat from tables",
+      },
+      {
+        contentId: "sha256:artifact-c-tie",
+        validUntil: "2027-01-01T00:00:00Z",
+        logicalName: "vacuum-basics",
+        tags: ["cleanup"],
+        bodyText: "general cleanup guidance for busy teams",
+      },
+      {
+        contentId: "sha256:artifact-b-tie",
+        validUntil: "2027-01-01T00:00:00Z",
+        logicalName: "pgvector-notes",
+        tags: ["database"],
+        bodyText: "postgres bloat notes and vacuum tips",
+      },
+    ];
+    const r = retrieveTopKLexical(rows, "postgres bloat vacuum", 10, now, false);
+    expect(r.scored.map((s) => [s.row.contentId, s.score])).toEqual([
+      ["sha256:artifact-a", 7],
+      ["sha256:artifact-b-tie", 3],
+      ["sha256:artifact-c-tie", 3],
+    ]);
+    expect(r.expiredShadow).toBe(0);
+    expect(r.scored.every((s) => Number.isInteger(s.score))).toBe(true);
+  });
+
+  it("excludes zero-score rows", () => {
+    const rows = [
+      {
+        contentId: "a",
+        validUntil: "2027-01-01T00:00:00Z",
+        logicalName: "react-hooks",
+        tags: ["frontend"],
+        bodyText: "useEffect cleanup patterns",
+      },
+    ];
+    const r = retrieveTopKLexical(rows, "postgres bloat vacuum", 10, now, false);
+    expect(r.scored).toEqual([]);
+  });
+
+  it("shares the tail: expired shadow counted, fresh list re-sliced to k", () => {
+    const rows = [
+      {
+        contentId: "expired-best",
+        validUntil: "2025-01-01T00:00:00Z", // expired, best lexical score
+        logicalName: "postgres-bloat",
+        tags: [],
+        bodyText: "postgres bloat vacuum",
+      },
+      {
+        contentId: "fresh-lower",
+        validUntil: "2027-01-01T00:00:00Z",
+        logicalName: "misc",
+        tags: [],
+        bodyText: "postgres notes",
+      },
+    ];
+    const r = retrieveTopKLexical(rows, "postgres bloat vacuum", 1, now, false);
+    expect(r.expiredShadow).toBe(1);
+    expect(r.scored.map((s) => s.row.contentId)).toEqual(["fresh-lower"]);
   });
 });

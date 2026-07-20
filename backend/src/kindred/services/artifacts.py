@@ -143,6 +143,7 @@ async def upload_artifact(
         valid_until=datetime.fromisoformat(metadata["valid_until"]),
         tags=metadata.get("tags", []),
         embedding=embedding,
+        body_content_id=actual_body_cid,
     )
     session.add(art)
     await session.flush()

@@ -28,7 +28,10 @@ class Settings(BaseSettings):
     rate_limit_ask_per_min: int = 30
     rate_limit_contribute_per_hour: int = 10
     rate_limit_install_per_hour: int = 20
-    embedding_provider: str = "fake"
+    # "lexical" (default): deterministic integer scoring in app code, no AI/API
+    # cost. "openai": embedding-cosine, opt-in. "fake": deterministic hash
+    # embeddings, test-only.
+    embedding_provider: str = "lexical"
     openai_api_key: SecretStr | None = None
 
     @property

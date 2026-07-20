@@ -68,10 +68,17 @@ async def db_session() -> AsyncIterator[AsyncSession]:
             raise
 
 
-def get_embedding_provider() -> EmbeddingProvider:
+def get_embedding_provider() -> EmbeddingProvider | None:
+    """None in lexical mode (the default) — no embedding computed, no API call.
+
+    `"openai"`/`"fake"` still resolve to a real provider via `get_provider`.
+    """
     global _provider
+    settings = get_settings()
+    if settings.embedding_provider == "lexical":
+        return None
     if _provider is None:
-        _provider = get_provider(get_settings())
+        _provider = get_provider(settings)
     return _provider
 
 

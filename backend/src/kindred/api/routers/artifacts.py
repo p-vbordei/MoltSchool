@@ -21,7 +21,7 @@ async def upload(
     req: UploadArtifactReq,
     session: AsyncSession = Depends(db_session),
     store: ObjectStore = Depends(get_object_store),
-    provider: EmbeddingProvider = Depends(get_embedding_provider),
+    provider: EmbeddingProvider | None = Depends(get_embedding_provider),
 ):
     k = await get_kindred_by_slug(session, slug)
     body = base64.b64decode(req.body_b64)

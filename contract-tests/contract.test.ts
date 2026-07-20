@@ -20,6 +20,7 @@ import {
   getKindredBySlug,
   getUserByPubkey,
   listArtifacts,
+  registerAgent,
   registerUser,
   runFullFlow,
   uniqueSuffix,
@@ -46,6 +47,18 @@ const ISO_TS_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/;
 const aUuid = () => expect.stringMatching(UUID_RE);
 const aTimestamp = () => expect.stringMatching(ISO_TS_RE);
 
+/** Asserts `actual` is an ISO-8601 timestamp string representing the SAME
+ * instant as `expectedIso` — not just "looks like a timestamp". valid_from/
+ * valid_until are CLIENT-supplied values the server merely reformats, so a
+ * backend that substituted a different (but shape-valid) date must fail
+ * this, even though a bare regex match would let it through. Formatting
+ * differences (e.g. Python's "+00:00" vs JS's "Z", trailing zero padding)
+ * are allowed — only the underlying instant is compared. */
+function expectSameInstant(actual: unknown, expectedIso: string): void {
+  expect(actual).toEqual(aTimestamp());
+  expect(new Date(actual as string).getTime()).toBe(new Date(expectedIso).getTime());
+}
+
 describe.each(BACKENDS)("contract @ %s", (baseUrl) => {
   it("GET /healthz", async () => {
     const res = await fetch(`${baseUrl}/healthz`);
@@ -69,6 +82,36 @@ describe.each(BACKENDS)("contract @ %s", (baseUrl) => {
     expect(fetched.body).toEqual(created.body);
     // Same row, not just the same shape.
     expect(fetched.body.id).toBe(created.body.id);
+  });
+
+  it("POST /v1/users error case: duplicate email -> 409 Conflict shape", async () => {
+    const email = `contract-${uniqueSuffix()}@example.test`;
+    const first = await registerUser(baseUrl, { email });
+    expect(first.status).toBe(201);
+
+    // Same email, fresh pubkey — the email uniqueness check, not the pubkey one.
+    const dup = await registerUser(baseUrl, { email });
+    expect(dup.status).toBe(409);
+    expect(dup.body).toEqual({ error: "ConflictError", message: expect.any(String) });
+  });
+
+  it("GET /v1/users/by-pubkey/{pubkey} error case: malformed pubkey -> 400 ValidationError shape", async () => {
+    const res = await fetch(`${baseUrl}/v1/users/by-pubkey/${encodeURIComponent("not-a-valid-pubkey")}`);
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({ error: "ValidationError", message: expect.any(String) });
+  });
+
+  it("POST /v1/users/{user_id}/agents error case: forged owner signature -> 401 SignatureError shape", async () => {
+    const owner = await registerUser(baseUrl);
+    expect(owner.status).toBe(201);
+    const impostor = await crypto.generateKeypair(); // NOT the owner's keypair
+
+    const forged = await registerAgent(baseUrl, {
+      userId: owner.body.id,
+      ownerKeypair: impostor, // signs with a key that isn't the registered owner's
+    });
+    expect(forged.status).toBe(401);
+    expect(forged.body).toEqual({ error: "SignatureError", message: expect.any(String) });
   });
 
   it("POST /v1/kindreds + GET /v1/kindreds/{slug}", async () => {
@@ -138,6 +181,11 @@ describe.each(BACKENDS)("contract @ %s", (baseUrl) => {
       artifact,
     });
     expect(uploaded.status).toBe(201);
+    // valid_from/valid_until are client-supplied (artifact.metadata) and the
+    // server only reformats them — assert same INSTANT, not just ISO shape,
+    // so a backend substituting a different (still shape-valid) date fails.
+    expectSameInstant(uploaded.body.valid_from, artifact.metadata.valid_from as string);
+    expectSameInstant(uploaded.body.valid_until, artifact.metadata.valid_until as string);
     expect(uploaded.body).toEqual({
       content_id: artifact.contentId,
       type: "routine",

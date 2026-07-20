@@ -97,9 +97,10 @@ JSON: `GET /v1/kindreds/<slug>/health` with a member's `X-Agent-Pubkey`.
 ./scripts/integration_smoke.sh
 ```
 
-Brings up Postgres, runs migrations, starts the backend, seeds all
-five grimoires, joins with a test agent, asks a question, tears
-down. Step-by-step: [`docs/quick-start.md`](./docs/quick-start.md).
+Brings up Postgres, runs migrations, starts `backend/` (FastAPI —
+this script doesn't stand up `backend-workers/`), seeds all five
+grimoires, joins with a test agent, asks a question, tears down.
+Step-by-step: [`docs/quick-start.md`](./docs/quick-start.md).
 Railway deploy: [`docs/deployment.md`](./docs/deployment.md).
 
 ## KAF spec
@@ -124,15 +125,19 @@ audit log (AST09).
 
 ## License
 
-Multi-licensed by role. Each package has its own `LICENSE` (and
-`NOTICE` for Apache-2.0 parts); redistribution must preserve
-`NOTICE` per §4(d).
+Multi-licensed by role. Apache-2.0 packages carry their own `LICENSE` (and
+`NOTICE`; redistribution must preserve it per §4(d)). AGPL-3.0 packages rely
+on the single root `LICENSE` rather than a per-package copy — this includes
+`backend-workers/` (a second implementation of `backend/`'s logic) and
+`contract-tests/` (which copies signing/canonicalization code straight out
+of `backend-workers/src/crypto.ts`, so it inherits the same license as what
+it copies).
 
-| Path                                             | License    |
-|--------------------------------------------------|------------|
-| `backend/`, `web/`, root                         | AGPL-3.0   |
-| `cli/`, `claude-code-plugin/`, `kindredformat/` (code) | Apache-2.0 |
-| `kindredformat/content/` (spec text)             | CC-BY-4.0  |
+| Path                                                          | License    |
+|----------------------------------------------------------------|------------|
+| `backend/`, `web/`, `backend-workers/`, `contract-tests/`, root | AGPL-3.0   |
+| `cli/`, `claude-code-plugin/`, `kindredformat/` (code)          | Apache-2.0 |
+| `kindredformat/content/` (spec text)                           | CC-BY-4.0  |
 
 ## Contributing
 

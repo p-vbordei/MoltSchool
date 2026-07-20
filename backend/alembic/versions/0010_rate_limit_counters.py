@@ -12,6 +12,20 @@ that shared state, read/written ONLY by backend-workers/src/ratelimit.ts.
 No SQLAlchemy model is registered for it (nothing in the Python backend ever
 queries it) — Alembic still owns the schema, per the project's single-owner
 rule, it's just that this particular table has no ORM-side consumer.
+
+Two ceilings worth knowing about, both accepted tradeoffs rather than bugs:
+
+1. Fixed-window boundary: a burst straddling a window boundary can let up
+   to ~2x the configured limit through in the worst case (see the ponytail
+   comment in `upgrade()` below and in ratelimit.ts).
+2. Unbounded growth: every (bucket_key, window_start) pair gets its own row,
+   forever — this migration adds no TTL, index-based eviction, or cron
+   cleanup. `ratelimit.ts::sweepOldCounters` opportunistically deletes rows
+   older than 2 hours on ~1% of requests to keep this bounded in the shared
+   production DB without a scheduled job. If that ever proves insufficient,
+   the upgrade path is a real scheduled cleanup (Workers Cron Trigger or a
+   periodic `DELETE ... WHERE window_start < now() - interval '2 hours'`
+   run out-of-band).
 """
 from collections.abc import Sequence
 

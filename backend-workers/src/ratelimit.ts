@@ -60,6 +60,25 @@ function intEnv(v: string | undefined, fallback: number): number {
   return Number.isFinite(n) && n > 0 ? n : fallback;
 }
 
+// No eviction otherwise: `rate_limit_counters` gets one permanent row per
+// (bucket_key, window_start) that's ever been hit, in a table shared by
+// production. 2h is comfortably past the largest window in use (1h,
+// contribute/install), so any row this old is dead weight, never a live
+// bucket. 1% of requests keeps the table bounded without a scheduled job or
+// extra infra.
+//
+// ponytail: opportunistic probabilistic sweep, not a cron job — a Workers
+// Cron Trigger + scheduled handler is the upgrade path if row count ever
+// needs a harder guarantee than "small multiple of recently-active buckets".
+const SWEEP_PROBABILITY = 0.01;
+const SWEEP_MAX_AGE_MS = 2 * 60 * 60 * 1000;
+
+async function sweepOldCounters(sql: ReturnType<typeof getSql>): Promise<void> {
+  if (Math.random() >= SWEEP_PROBABILITY) return;
+  const cutoff = new Date(Date.now() - SWEEP_MAX_AGE_MS).toISOString();
+  await sql`delete from rate_limit_counters where window_start < ${cutoff}`;
+}
+
 /** Atomic upsert-and-increment: a single `INSERT ... ON CONFLICT DO UPDATE`
  * is one round trip and race-free under Postgres's row-level locking — no
  * separate check-then-increment step that a concurrent request could win.
@@ -81,6 +100,7 @@ async function hitAndCount(
     do update set count = rate_limit_counters.count + 1
     returning count
   `;
+  await sweepOldCounters(sql);
   return rows[0].count as number;
 }
 

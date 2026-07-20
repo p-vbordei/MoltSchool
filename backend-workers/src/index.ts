@@ -12,9 +12,7 @@ import { rateLimit } from "./ratelimit.js";
 
 export type Env = {
   DATABASE_URL: string;
-  OPENAI_API_KEY: string;
   FACILITATOR_SIGNING_KEY_HEX: string;
-  EMBEDDING_PROVIDER: string;
   // Same defaults as kindred.config.Settings's rate_limit_* fields — see
   // src/ratelimit.ts. All optional; missing/invalid falls back to that
   // default rather than failing the request.

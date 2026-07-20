@@ -70,7 +70,11 @@ const TEST_DATABASE_URL = process.env.TEST_DATABASE_URL;
 beforeAll(async () => {
   if (!TEST_DATABASE_URL) return;
   const sql = neon(TEST_DATABASE_URL);
-  await sql`delete from rate_limit_counters`;
+  // Narrowed to the /install bucket only (not `delete from
+  // rate_limit_counters` unconditionally) — a run accidentally pointed at
+  // the wrong database can only ever clear this one prefix, never nuke an
+  // unrelated table's rows wholesale.
+  await sql`delete from rate_limit_counters where bucket_key like 'install:%'`;
 });
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -1152,6 +1156,15 @@ describe.each(BACKENDS)("contract @ %s", (baseUrl) => {
 // and are skipped entirely if that env var isn't set.
 const WORKERS_BASE_URL = process.env.WORKERS_BASE_URL;
 
+if (!WORKERS_BASE_URL) {
+  console.warn(
+    "\n*** WORKERS_BASE_URL is not set — the entire 'rate limiting (Task 14)' " +
+      "describe block is SKIPPED, not failed. This run reports green with " +
+      "fewer tests, not full coverage. Set WORKERS_BASE_URL to a running " +
+      "backend-workers instance to include it. ***\n",
+  );
+}
+
 describe.skipIf(!WORKERS_BASE_URL)("rate limiting (Task 14) — Workers-only", () => {
   const baseUrl = WORKERS_BASE_URL as string;
 
@@ -1255,6 +1268,16 @@ describe.skipIf(!WORKERS_BASE_URL)("rate limiting (Task 14) — Workers-only", (
 // single-backend run, or a run without WORKERS_BASE_URL set).
 const FASTAPI_BASE_URL = BACKENDS.find((b) => b !== WORKERS_BASE_URL);
 const CAN_RUN_INTEROP = Boolean(WORKERS_BASE_URL && FASTAPI_BASE_URL && FASTAPI_BASE_URL !== WORKERS_BASE_URL);
+
+if (!CAN_RUN_INTEROP) {
+  console.warn(
+    "\n*** CAN_RUN_INTEROP is false — the entire 'cross-backend interop " +
+      "(Task 15)' describe block is SKIPPED, not failed. This run reports " +
+      "green without proving the two backends share a database. Set both " +
+      "WORKERS_BASE_URL and a distinct FastAPI URL in BACKENDS to include " +
+      "it. ***\n",
+  );
+}
 
 /** Asserts an artifact row read back from one backend matches, field for
  * field, a row a (possibly different) backend just produced — EXCEPT

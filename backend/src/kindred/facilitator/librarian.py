@@ -101,7 +101,10 @@ async def _score_cosine(
     scored = [
         (a, _cosine(query_vec, a.embedding)) for a in artifacts if a.embedding is not None
     ]
-    scored.sort(key=lambda p: p[1], reverse=True)
+    # Same deterministic tiebreak as _score_lexical (equal scores order by
+    # content_id ascending) — without it, ties could order differently
+    # across backends on this opt-in path too.
+    scored.sort(key=lambda p: (-p[1], p[0].content_id))
     return scored
 
 

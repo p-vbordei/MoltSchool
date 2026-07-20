@@ -22,7 +22,7 @@ both are held to the same contract.
 - **Business logic is hand-ported, not shared.** Every module here
   (`crypto.ts`, `sanitizer.ts`, `librarian.ts`, `policy.ts`, `audit.ts`, each
   file under `src/routes/`) mirrors a specific Python module byte-for-byte in
-  behavior (canonical JSON, ed25519 signing, injection regexes, cosine +
+  behavior (canonical JSON, ed25519 signing, injection regexes,
   lexical retrieval, membership/expiry policy, audit sequencing). There is no
   code sharing between the two languages — a change to a business rule in
   one backend has no effect on the other unless someone also edits this
@@ -30,11 +30,29 @@ both are held to the same contract.
   drift: it fires the same requests at both backends and asserts identical
   responses. Any change to business logic in either backend should come with
   a contract-test assertion, not just a unit test here.
+- **This backend is lexical-only.** `librarian.ts` also exports `cosine` and
+  `retrieveTopK` (cosine-embedding scoring), unit-tested alongside the
+  lexical path — but no route here ever calls them; `routes/ask.ts` always
+  calls `retrieveTopKLexical`, and `routes/artifacts.ts` always inserts
+  `embedding` as `null`. The embedding-cosine opt-in is real only on the
+  Python backend (`backend/src/kindred/embeddings`); it was never wired up
+  on this side. Treat `cosine`/`retrieveTopK` as dead-but-tested code, not a
+  working feature.
 - **Rate limiting is genuinely different** (`src/ratelimit.ts`): FastAPI
   keeps in-process sliding-window buckets (meaningless across Workers'
-  stateless isolates), so this backend uses a fixed-window counter table in
-  the shared Neon DB instead. `contract-tests/` deliberately does not assert
-  cross-backend equality here — see its README.
+  stateless isolates), so this backend uses a fixed-window counter table
+  (`rate_limit_counters`) in the shared Neon DB instead. `contract-tests/`
+  deliberately does not assert cross-backend equality here — see its
+  README. Two things worth knowing about that table:
+  - **Fixed-window ceiling:** a burst straddling a window boundary can let
+    up to ~2x the configured limit through in the worst case (documented in
+    the migration and in `src/ratelimit.ts`; upgrade path is a weighted
+    sliding window if that ceiling ever matters).
+  - **Unbounded growth:** every `(bucket_key, window_start)` pair gets its
+    own row, forever — nothing deletes old rows. `hitAndCount` runs a cheap,
+    probabilistic sweep (`DELETE ... WHERE window_start < now() - 2h`, ~1%
+    of requests) to keep this from growing without bound in the shared
+    production DB; see the `ponytail:` comment in `src/ratelimit.ts`.
 
 ## Run it locally
 
@@ -48,15 +66,13 @@ Create `backend-workers/.dev.vars` (already gitignored — never commit it):
 ```
 DATABASE_URL=postgresql://user:pass@host/db?sslmode=require
 FACILITATOR_SIGNING_KEY_HEX=<same 64-char hex as backend/.env's KINDRED_FACILITATOR_SIGNING_KEY_HEX>
-EMBEDDING_PROVIDER=lexical
 ```
 
-`EMBEDDING_PROVIDER=lexical` is the zero-cost default (deterministic integer
-scoring in app code, no AI, no API key) — matches `backend/`'s default. Set
-it to `openai` and add an `OPENAI_API_KEY` line only if you want
-cosine-embedding retrieval instead; `wrangler.toml`'s checked-in `[vars]`
-default is `openai`, so **local `.dev.vars` values always win** and are what
-actually run.
+This backend is lexical-only retrieval (deterministic integer scoring in app
+code, no AI, no API key, no per-query cost) with no config switch — there is
+no `EMBEDDING_PROVIDER` or `OPENAI_API_KEY` var here to set. If you want
+cosine-embedding retrieval, that only exists on the Python backend
+(`backend/`, via `KINDRED_EMBEDDING_PROVIDER=openai` — see its README).
 
 ```bash
 npm install

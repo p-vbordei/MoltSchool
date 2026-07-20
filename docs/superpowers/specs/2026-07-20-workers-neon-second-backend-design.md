@@ -61,9 +61,9 @@ Hono app on Workers. Mirrors the FastAPI route surface 1:1.
 | Object store       | `artifact_bodies` BYTEA         | Same table, raw SQL                            |
 | Retrieval scoring  | lexical, integer-only, in app code | same algorithm, same golden vectors        |
 | Top-k / expiry / shadow | pure function over scored rows | pure function over scored rows (same algorithm) |
-| Embeddings (opt-in) | OpenAI `text-embedding-3-small` | Same, via `fetch`                             |
+| Embeddings (opt-in) | OpenAI `text-embedding-3-small` | Not implemented — `librarian.ts` exports a unit-tested `cosine`/`retrieveTopK` pair, but no route calls them; this backend is lexical-only in practice (see "Open items" below) |
 | Signing            | PyNaCl ed25519                  | `@noble/ed25519` (already a web dep)           |
-| Rate limiting      | in-app counters                 | Workers Rate Limiting binding                  |
+| Rate limiting      | in-app counters                 | Neon counter table (see below), not the Workers Rate Limiting binding |
 | Config/secrets     | env vars                        | Workers vars + secrets (`wrangler`)            |
 
 **Query layer decision — raw SQL, not Drizzle.** Alembic already owns
@@ -161,5 +161,14 @@ the single backend — but that is out of scope now (YAGNI).
   `@noble/ed25519` paths (test with a known page + signature).
 - Confirm the Neon free tier's autosuspend cold-start latency is
   acceptable for `kin ask`; note it if not.
-- Confirm Workers Rate Limiting binding covers the three limits the
-  FastAPI side enforces (ask/min, contribute/hour, install/hour).
+- ~~Confirm Workers Rate Limiting binding covers the three limits the
+  FastAPI side enforces (ask/min, contribute/hour, install/hour).~~
+  Resolved during implementation: it doesn't — the binding's `simple.period`
+  only accepts 10 or 60 seconds, and the contribute/install limits are
+  per-HOUR. Implemented instead as a fixed-window counter table in the
+  shared Neon DB (`rate_limit_counters`, `backend-workers/src/ratelimit.ts`).
+- Embeddings opt-in on the Workers side (row above) was never implemented —
+  `EMBEDDING_PROVIDER`/`OPENAI_API_KEY` config and the `fetch`-based call
+  described above don't exist in `backend-workers/src/`. If cosine retrieval
+  is ever needed there, `librarian.ts`'s existing `cosine`/`retrieveTopK`
+  would need a route to call them and an `Env` field to select them.

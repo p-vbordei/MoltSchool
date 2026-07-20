@@ -433,13 +433,13 @@ npx wrangler secret put FACILITATOR_SIGNING_KEY_HEX   # same value generated in 
 npx wrangler deploy
 ```
 
-`wrangler.toml`'s checked-in `[vars]` block defaults `EMBEDDING_PROVIDER` to
-`"openai"` — if you don't want an OpenAI dependency, change that line to
-`"lexical"` before deploying (matches `backend/`'s own default: integer-only
-lexical scoring, no AI, no API key, no extra cost). If you do want
-cosine-embedding retrieval, leave it as `"openai"` and add
-`npx wrangler secret put OPENAI_API_KEY`. The three `RATE_LIMIT_*_PER_*`
-vars need no secret — they're plain `[vars]`.
+`backend-workers/` is lexical-only retrieval — there is no
+`EMBEDDING_PROVIDER` or `OPENAI_API_KEY` var/secret to set here; it doesn't
+read either. Cosine-embedding retrieval is an opt-in feature on the Python
+backend only (`KINDRED_EMBEDDING_PROVIDER=openai` on `kindred-backend`, see
+the Path A env-var table above) — it was never wired up on the Workers side.
+The three `RATE_LIMIT_*_PER_*` vars need no secret — they're plain `[vars]`
+in `backend-workers/wrangler.toml`.
 
 ### 4. Deploy the web UI via OpenNext
 

@@ -7,7 +7,21 @@ compatibility_flags = ["nodejs_compat"]
 directory = ".open-next/assets"
 binding = "ASSETS"
 
-[vars]
-# Backend base URL read via src/lib/env.ts (process.env.KINDRED_BACKEND_URL).
-# Point this at the deployed backend before running `wrangler deploy`.
-KINDRED_BACKEND_URL = "http://localhost:8000"
+# KINDRED_BACKEND_URL (read via src/lib/env.ts, process.env.KINDRED_BACKEND_URL)
+# is deliberately NOT set here. It used to default to "http://localhost:8000"
+# in this file, reading like a real production value — following
+# docs/deployment.md's Path B steps without editing this file leaves a
+# deployed Worker looking configured while actually pointed at localhost.
+# Set it explicitly before deploying, either via `[vars]` in this file:
+#
+#   [vars]
+#   KINDRED_BACKEND_URL = "https://<your-deployed-backend>"
+#
+# or `npx wrangler deploy --var KINDRED_BACKEND_URL:https://<your-deployed-backend>`.
+# Note: src/lib/env.ts itself still falls back to "http://localhost:8000"
+# when the var is unset (a deliberate local-dev convenience, matching
+# backend/'s default port) — leaving this file's var unset does not, on its
+# own, make a misconfigured Workers deploy throw. The actual fail-loudly
+# guarantee would require removing that fallback in src/lib/env.ts, which is
+# out of scope here (it's relied on for local `next dev`); this file at
+# least stops advertising a stale-looking "default" as production-ready.

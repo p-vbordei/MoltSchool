@@ -201,10 +201,11 @@ export function mountArtifacts() {
         values (${actualBodyCid}, ${byteaHex(body)})
         on conflict (content_id) do nothing
       `;
-      // 8. EMBEDDING_PROVIDER=lexical -> no provider configured -> embedding
-      // stays NULL. No embedding call is made (ponytail: this is the only
-      // configuration this deployment runs; add provider dispatch if a
-      // non-lexical EMBEDDING_PROVIDER is ever wired up here).
+      // 8. This backend is lexical-only (see routes/ask.ts, which always
+      // calls retrieveTopKLexical) — embedding stays NULL unconditionally,
+      // no provider call is made. Embeddings are an opt-in feature on the
+      // Python backend only (kindred.embeddings); ponytail: add provider
+      // dispatch + an Env field here if this backend ever needs it too.
       const id = crypto.randomUUID();
       const tags = (metadata.tags as string[] | undefined) ?? [];
       const insertedRows = await sql`

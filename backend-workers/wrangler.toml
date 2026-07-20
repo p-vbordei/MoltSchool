@@ -1,0 +1,27 @@
+name = "kindred-backend-workers"
+main = "src/index.ts"
+compatibility_date = "2025-07-01"
+compatibility_flags = ["nodejs_compat"]
+
+# DATABASE_URL, OPENAI_API_KEY, FACILITATOR_SIGNING_KEY_HEX set via
+# `wrangler secret put`. EMBEDDING_PROVIDER via [vars].
+[vars]
+EMBEDDING_PROVIDER = "openai"
+
+[[unsafe.bindings]]
+name = "RL_ASK"
+type = "ratelimit"
+namespace_id = "1001"
+simple = { limit = 30, period = 60 }
+
+[[unsafe.bindings]]
+name = "RL_CONTRIBUTE"
+type = "ratelimit"
+namespace_id = "1002"
+simple = { limit = 10, period = 60 }
+
+[[unsafe.bindings]]
+name = "RL_INSTALL"
+type = "ratelimit"
+namespace_id = "1003"
+simple = { limit = 20, period = 60 }

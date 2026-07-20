@@ -1,8 +1,11 @@
 """E2E: register → kindred → join → upload 3 artefacts → bless → ask → outcome.
 
 Covers the full Facilitator flow with real HTTP calls (no service-layer shortcuts).
-Uses the same FakeEmbeddingProvider path the test `api_test_deps` wires up, so
-the retrieval step actually runs cosine similarity.
+`embedding_provider` defaults to `"lexical"` and this suite doesn't override
+`get_embedding_provider`, so the retrieval step here runs the default lexical
+scoring path (see `kindred.facilitator.librarian._score_lexical`). The opt-in
+cosine path (`FakeEmbeddingProvider`) has its own end-to-end coverage in
+`tests/api/test_ask_api.py::test_ask_cosine_path_end_to_end`.
 """
 import base64
 from datetime import UTC, datetime, timedelta

@@ -157,7 +157,10 @@ export function retrieveTopKLexical<T extends LexicalRow>(
     if (score > 0) scoredAll.push({ row, score });
   }
   // Deterministic tiebreak: equal scores order by contentId ascending, or the
-  // two backends could order ties differently.
-  scoredAll.sort((p, q) => q.score - p.score || p.row.contentId.localeCompare(q.row.contentId));
+  // two backends could order ties differently. Ordinal (codepoint) comparison,
+  // NOT localeCompare() — ICU collation isn't guaranteed stable across
+  // Node/ICU builds, and this must match Python's plain `<` string ordering.
+  const cidAsc = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+  scoredAll.sort((p, q) => q.score - p.score || cidAsc(p.row.contentId, q.row.contentId));
   return tail(scoredAll, k, nowISO, includeExpired);
 }

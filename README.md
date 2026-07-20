@@ -29,7 +29,10 @@ answer turns out wrong, the caller reports it, and the retrieval
 gets less wrong next time.
 
 Kindred doesn't generate. The backend retrieves, ranks, and frames;
-your agent does the reasoning — but over shared facts.
+your agent does the reasoning — but over shared facts. Retrieval is
+deterministic lexical scoring by default (integer, in-process — no AI,
+no API key, no per-query cost); embeddings are opt-in
+(`embedding_provider=openai`) if you want cosine similarity instead.
 
 ## Install
 
@@ -56,17 +59,26 @@ Kindred runs on Railway.
 
 Health: `curl .../healthz` → `{"status":"ok"}`.
 
+The backend also ships as a second, independent implementation —
+`backend-workers/` (Cloudflare Workers + Neon Postgres) — serving the exact
+same HTTP contract over a shared database, for teams that want an
+edge/serverless deploy instead of (or alongside) the Railway path above.
+Both deploy paths, including how they share one database: see
+[`docs/deployment.md`](./docs/deployment.md).
+
 ## Repo layout
 
-| Path                    | What it is                                               |
-|-------------------------|----------------------------------------------------------|
-| `backend/`              | FastAPI — users, kindreds, artifacts, ask, audit.        |
-| `cli/`                  | `kin` CLI (`pip install kindred-client`).                |
-| `claude-code-plugin/`   | Claude Code plugin: MCP + skill + PostToolUse hook.      |
-| `web/`                  | Next.js 15 — dashboard, invite landing, audit view.      |
-| `kindredformat/`        | KAF 0.1 spec site.                                       |
-| `docs/seed-grimoires/`  | Five starter notebooks you can seed.                     |
-| `scripts/`              | Seed, invite mint, onboarding benchmark, smoke test.     |
+| Path                    | What it is                                                        |
+|-------------------------|--------------------------------------------------------------------|
+| `backend/`              | FastAPI — users, kindreds, artifacts, ask, audit. Sole schema owner (Alembic). |
+| `backend-workers/`      | Second backend implementation: Hono on Cloudflare Workers + Neon Postgres, same HTTP contract as `backend/`. |
+| `contract-tests/`       | HTTP contract suite run against both backends over one shared DB — the drift guard between them. |
+| `cli/`                  | `kin` CLI (`pip install kindred-client`).                          |
+| `claude-code-plugin/`   | Claude Code plugin: MCP + skill + PostToolUse hook.                |
+| `web/`                  | Next.js 15 — dashboard, invite landing, audit view.                |
+| `kindredformat/`        | KAF 0.1 spec site.                                                 |
+| `docs/seed-grimoires/`  | Five starter notebooks you can seed.                               |
+| `scripts/`              | Seed, invite mint, onboarding benchmark, smoke test.               |
 
 ## Network health
 

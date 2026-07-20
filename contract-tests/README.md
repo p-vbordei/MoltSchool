@@ -69,15 +69,42 @@ in this mode, so no `OPENAI_API_KEY` is required.
 The suite is safe to run repeatedly against the same database — every run
 mints fresh emails/slugs/keypairs.
 
-## Running against both backends (once Workers implements the routes)
+## Running against both backends
 
 ```bash
-cd backend-workers && npm run dev &   # or wrangler dev, on its own port
-BACKENDS=http://127.0.0.1:8000,http://127.0.0.1:8787 npx vitest run
+cd backend && uv run uvicorn kindred.api.main:app --port 8000 &
+cd backend-workers && npx wrangler dev --port 8787 &
+cd contract-tests && BACKENDS=http://127.0.0.1:8000,http://127.0.0.1:8787 \
+  WORKERS_BASE_URL=http://127.0.0.1:8787 npx vitest run
 ```
 
-Both backends must point at the same shared Postgres for this to be a
-meaningful drift check.
+Both backends must point at the same shared Postgres (`backend/.env`'s
+`KINDRED_DATABASE_URL` and `backend-workers/.dev.vars`'s `DATABASE_URL` —
+same value, same `FACILITATOR_SIGNING_KEY_HEX`) for this to be a meaningful
+drift check. `WORKERS_BASE_URL` also gates the Task 14 rate-limit and Task 15
+cross-backend interop tests below — set it whenever the Workers backend is
+one of the two.
+
+## Cross-backend interop (Task 15)
+
+Every `describe.each(BACKENDS)` assertion above proves each backend, run
+alone, satisfies the same shape — agreement follows by transitivity, but
+that's a weaker claim than "these two backends genuinely share one live
+database" (a backend accidentally pointed at a different DB would still
+pass). A separate suite, gated on `WORKERS_BASE_URL` plus a FastAPI entry in
+`BACKENDS`, writes through **one** backend and reads through the **other**
+inside a single test:
+
+- Publish an artifact via FastAPI, read it back via Workers' `GET
+  .../artifacts` (and the reverse) — same `content_id`, `tier`, and every
+  other field.
+- Bless via one backend, confirm the `tier`/`blessings_count` flip is
+  visible via the other (both directions).
+- `/ask` via one backend retrieves an artifact published via the other.
+
+This only produces the expected concrete values if both base URLs are
+talking to the same live Postgres — the actual payoff of the shared-DB
+architecture, not just "both backends behave the same."
 
 ## Rate limiting (Workers-only)
 

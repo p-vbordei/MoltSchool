@@ -1081,3 +1081,182 @@ describe.skipIf(!WORKERS_BASE_URL)("rate limiting (Task 14) — Workers-only", (
     }
   });
 });
+
+// --- Task 15: explicit cross-backend interoperation over the shared Neon DB ---
+//
+// Everything above proves each backend, run ALONE, satisfies the same fixed
+// shape — agreement between backends follows by transitivity (see the header
+// comment). That is not the same claim as "the two backends genuinely share
+// one live database": a bug that silently pointed one backend at a different
+// DB, or cached rows in-process, would still pass every describe.each
+// assertion above (each backend would just be self-consistent against its
+// own data). These tests write through ONE backend and read through the
+// OTHER inside a single `it`, which only produces the expected concrete
+// value if they are the same live Postgres instance — the actual payoff of
+// the shared-DB architecture. Requires BACKENDS to contain a FastAPI base
+// URL distinct from WORKERS_BASE_URL; skipped otherwise (e.g. a
+// single-backend run, or a run without WORKERS_BASE_URL set).
+const FASTAPI_BASE_URL = BACKENDS.find((b) => b !== WORKERS_BASE_URL);
+const CAN_RUN_INTEROP = Boolean(WORKERS_BASE_URL && FASTAPI_BASE_URL && FASTAPI_BASE_URL !== WORKERS_BASE_URL);
+
+/** Asserts an artifact row read back from one backend matches, field for
+ * field, a row a (possibly different) backend just produced — EXCEPT
+ * valid_from/valid_until, which are compared by instant, not string. Each
+ * backend serializes those two the way its own language does (Python's
+ * `.isoformat()` -> "+00:00", JS's `Date#toISOString()` -> "Z") — a real,
+ * cosmetic-only divergence already tolerated elsewhere in this file via
+ * `expectSameInstant`, not something either backend needs to fix. Every
+ * other field (content_id, tier, blessings_count, ...) must match exactly:
+ * that's the actual cross-backend claim being tested here. */
+function expectArtifactMatches(
+  actual: Record<string, unknown> | undefined,
+  expected: Record<string, unknown>,
+): void {
+  expect(actual).toBeDefined();
+  const { valid_from: expectedFrom, valid_until: expectedUntil, ...restExpected } = expected;
+  const { valid_from: actualFrom, valid_until: actualUntil, ...restActual } = actual as Record<string, unknown>;
+  expect(restActual).toEqual(restExpected);
+  expectSameInstant(actualFrom, expectedFrom as string);
+  expectSameInstant(actualUntil, expectedUntil as string);
+}
+
+describe.skipIf(!CAN_RUN_INTEROP)("cross-backend interop over the shared Neon DB (Task 15)", () => {
+  const fastapi = FASTAPI_BASE_URL as string;
+  const workers = WORKERS_BASE_URL as string;
+
+  it("artifact published via FastAPI is read back via Workers, and vice versa — same content_id/tier/fields", async () => {
+    const fx = await runFullFlow(fastapi); // user/agent/kindred/invite/join all written through FastAPI
+
+    // FastAPI writes, Workers reads.
+    const viaFastapi = buildArtifact({ kindredId: fx.kindredId, logicalName: `interop-fastapi-${uniqueSuffix()}` });
+    const publishedOnFastapi = await uploadArtifact(fastapi, { slug: fx.slug, authorKeypair: fx.agent, artifact: viaFastapi });
+    expect(publishedOnFastapi.status).toBe(201);
+
+    const listedOnWorkers = await listArtifacts(workers, fx.slug);
+    expect(listedOnWorkers.status).toBe(200);
+    const foundOnWorkers = (listedOnWorkers.body as Array<Record<string, unknown>>).find(
+      (a) => a.content_id === viaFastapi.contentId,
+    );
+    // Concrete, not shape-only: the exact row FastAPI produced, field for field.
+    expectArtifactMatches(foundOnWorkers, publishedOnFastapi.body);
+
+    // Workers writes, FastAPI reads.
+    const viaWorkers = buildArtifact({ kindredId: fx.kindredId, logicalName: `interop-workers-${uniqueSuffix()}` });
+    const publishedOnWorkers = await uploadArtifact(workers, { slug: fx.slug, authorKeypair: fx.agent, artifact: viaWorkers });
+    expect(publishedOnWorkers.status).toBe(201);
+
+    const listedOnFastapi = await listArtifacts(fastapi, fx.slug);
+    expect(listedOnFastapi.status).toBe(200);
+    const foundOnFastapi = (listedOnFastapi.body as Array<Record<string, unknown>>).find(
+      (a) => a.content_id === viaWorkers.contentId,
+    );
+    expectArtifactMatches(foundOnFastapi, publishedOnWorkers.body);
+
+    // Both artifacts are visible from BOTH backends — the artifact list is a
+    // shared table, not per-backend storage. Re-fetch listedOnWorkers here:
+    // the copy captured earlier predates the Workers-side upload above and
+    // would only ever contain the first artifact.
+    const listedOnWorkersAfterBoth = await listArtifacts(workers, fx.slug);
+    expect(listedOnWorkersAfterBoth.status).toBe(200);
+    const idsOnFastapi = (listedOnFastapi.body as Array<{ content_id: string }>).map((a) => a.content_id);
+    const idsOnWorkers = (listedOnWorkersAfterBoth.body as Array<{ content_id: string }>).map((a) => a.content_id);
+    expect(idsOnFastapi).toEqual(expect.arrayContaining([viaFastapi.contentId, viaWorkers.contentId]));
+    expect(idsOnWorkers).toEqual(expect.arrayContaining([viaFastapi.contentId, viaWorkers.contentId]));
+  });
+
+  it("blessing through one backend flips tier/blessings_count visible through the other", async () => {
+    const owner = await registerUser(fastapi);
+    expect(owner.status).toBe(201);
+    const agent = await registerAgent(fastapi, { userId: owner.body.id, ownerKeypair: owner.keypair });
+    expect(agent.status).toBe(201);
+    // bless_threshold: 1 so a single blessing is enough to flip the tier.
+    const created = await createKindred(fastapi, { ownerPubkeyStr: owner.keypair.pubkeyStr, blessThreshold: 1 });
+    expect(created.status).toBe(201);
+
+    // Artifact 1: published + blessed via FastAPI; tier flip observed via Workers.
+    const artifact1 = buildArtifact({ kindredId: created.body.id, logicalName: `interop-bless-fastapi-${uniqueSuffix()}` });
+    const uploaded1 = await uploadArtifact(fastapi, { slug: created.slug, authorKeypair: agent.agentKeypair, artifact: artifact1 });
+    expect(uploaded1.status).toBe(201);
+    expect(uploaded1.body).toMatchObject({ tier: "peer-shared", blessings_count: 0 });
+
+    const blessed1 = await blessArtifact(fastapi, {
+      slug: created.slug,
+      contentId: artifact1.contentId,
+      signerKeypair: agent.agentKeypair,
+    });
+    expect(blessed1.status).toBe(201);
+
+    const listedOnWorkers = await listArtifacts(workers, created.slug);
+    expect(listedOnWorkers.status).toBe(200);
+    const foundOnWorkers = (listedOnWorkers.body as Array<Record<string, unknown>>).find(
+      (a) => a.content_id === artifact1.contentId,
+    );
+    expectArtifactMatches(foundOnWorkers, { ...uploaded1.body, tier: "class-blessed", blessings_count: 1 });
+
+    // Artifact 2: published + blessed via Workers; tier flip observed via FastAPI.
+    const artifact2 = buildArtifact({ kindredId: created.body.id, logicalName: `interop-bless-workers-${uniqueSuffix()}` });
+    const uploaded2 = await uploadArtifact(workers, { slug: created.slug, authorKeypair: agent.agentKeypair, artifact: artifact2 });
+    expect(uploaded2.status).toBe(201);
+    const blessed2 = await blessArtifact(workers, {
+      slug: created.slug,
+      contentId: artifact2.contentId,
+      signerKeypair: agent.agentKeypair,
+    });
+    expect(blessed2.status).toBe(201);
+
+    const listedOnFastapi = await listArtifacts(fastapi, created.slug);
+    expect(listedOnFastapi.status).toBe(200);
+    const foundOnFastapi = (listedOnFastapi.body as Array<Record<string, unknown>>).find(
+      (a) => a.content_id === artifact2.contentId,
+    );
+    expectArtifactMatches(foundOnFastapi, { ...uploaded2.body, tier: "class-blessed", blessings_count: 1 });
+  });
+
+  it("/ask through one backend retrieves an artifact published through the other", async () => {
+    const fx = await runFullFlow(fastapi); // owner/agent/kindred/join — a shared DB row, not backend-scoped
+
+    // Published (peer-shared, no bless needed given include_peer_shared) via
+    // FastAPI, retrieved via Workers' /ask using the SAME agent+kindred that
+    // FastAPI created and joined.
+    const logicalNameA = `interop-ask-fastapi-${uniqueSuffix()}`;
+    const artifactA = buildArtifact({ kindredId: fx.kindredId, logicalName: logicalNameA });
+    const uploadedA = await uploadArtifact(fastapi, { slug: fx.slug, authorKeypair: fx.agent, artifact: artifactA });
+    expect(uploadedA.status).toBe(201);
+
+    const askedViaWorkers = await askKindred(workers, {
+      slug: fx.slug,
+      agentKeypair: fx.agent,
+      query: logicalNameA,
+      includePeerShared: true,
+    });
+    expect(askedViaWorkers.status).toBe(200);
+    expect(askedViaWorkers.body.blocked_injection).toBe(false);
+    expect(askedViaWorkers.body.audit_id).toEqual(aUuid());
+    expect(askedViaWorkers.body.artifacts).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ content_id: artifactA.contentId, tier: "peer-shared" }),
+      ]),
+    );
+
+    // Reverse: published via Workers, retrieved via FastAPI's /ask.
+    const logicalNameB = `interop-ask-workers-${uniqueSuffix()}`;
+    const artifactB = buildArtifact({ kindredId: fx.kindredId, logicalName: logicalNameB });
+    const uploadedB = await uploadArtifact(workers, { slug: fx.slug, authorKeypair: fx.agent, artifact: artifactB });
+    expect(uploadedB.status).toBe(201);
+
+    const askedViaFastapi = await askKindred(fastapi, {
+      slug: fx.slug,
+      agentKeypair: fx.agent,
+      query: logicalNameB,
+      includePeerShared: true,
+    });
+    expect(askedViaFastapi.status).toBe(200);
+    expect(askedViaFastapi.body.blocked_injection).toBe(false);
+    expect(askedViaFastapi.body.audit_id).toEqual(aUuid());
+    expect(askedViaFastapi.body.artifacts).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ content_id: artifactB.contentId, tier: "peer-shared" }),
+      ]),
+    );
+  });
+});

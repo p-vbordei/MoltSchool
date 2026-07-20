@@ -15,6 +15,13 @@ const ESCAPED_CLOSING_TAG = "&lt;/kin:artifact&gt;";
 const MAX_QUERY_LEN = 10_000;
 // Control chars to strip: C0 except \t, \n, \r; plus DEL and C1.
 const CONTROL_CHARS_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g;
+// Zero-width chars invisible to detection regexes but usable to split
+// keywords (ZWSP, ZWNJ, ZWJ, WORD JOINER, BOM/ZWNBSP).
+const ZERO_WIDTH_RE = /[\u200B\u200C\u200D\u2060\uFEFF]/g;
+// CR and the Unicode line/paragraph separators: JS's `.` treats these as
+// line terminators (unlike Python's) which breaks cross-engine matching —
+// collapse all three to a plain space before detection, on both backends.
+const LINE_SEP_RE = /[\r\u2028\u2029]/g;
 
 // Ordered: first list → first pattern wins when reporting; all hits collected.
 const INJECTION_PATTERNS: [string, RegExp][] = [
@@ -79,14 +86,32 @@ export function detectInjectionPatterns(text: string): InjectionHit[] {
 }
 
 /**
- * Strip control chars (except \t\n\r) and enforce max length.
- * Throws if query exceeds 10k chars — the caller maps this to HTTP 400.
+ * Normalize, strip control chars (except \t\n\r), and enforce max length.
+ *
+ * Normalization (identical on the Python backend, see sanitizer.py):
+ *   1. NFKC-normalize — folds lookalike codepoints (e.g. U+212A KELVIN SIGN
+ *      -> "K") so the case-insensitive detection patterns catch them.
+ *   2. Strip zero-width chars — closes over-detection where a zero-width
+ *      char sits inside what should read as one word.
+ *   3. Collapse CR / LINE SEPARATOR / PARAGRAPH SEPARATOR to a plain space —
+ *      JS treats these as line terminators (Python's `.` doesn't), which
+ *      would otherwise make TS and Python detection diverge.
+ *
+ * Length is checked in code points (`[...q].length`), not UTF-16 units, so
+ * astral chars (e.g. emoji) count once each — matching Python's `len()`.
+ *
+ * Throws if the normalized query exceeds 10k code points — the caller maps
+ * this to HTTP 400.
  */
 export function sanitizeQuery(query: string): string {
-  if (query.length > MAX_QUERY_LEN) {
-    throw new Error(`query too long: ${query.length} > ${MAX_QUERY_LEN}`);
+  let normalized = query.normalize("NFKC");
+  normalized = normalized.replace(ZERO_WIDTH_RE, "");
+  normalized = normalized.replace(LINE_SEP_RE, " ");
+  const codePointLen = [...normalized].length;
+  if (codePointLen > MAX_QUERY_LEN) {
+    throw new Error(`query too long: ${codePointLen} > ${MAX_QUERY_LEN}`);
   }
-  return query.replace(CONTROL_CHARS_RE, "");
+  return normalized.replace(CONTROL_CHARS_RE, "");
 }
 
 /**

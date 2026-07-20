@@ -161,6 +161,10 @@ export interface ArtifactRow {
   outcomeSuccesses: number;
   supersededBy: string | null;
   embedding: number[] | null;
+  // content_id of the raw body in artifact_bodies (== computeContentId(body)) —
+  // nullable for rows that predate this column. Lets /ask retrieval re-fetch
+  // body text for lexical scoring. Mirrors Artifact.body_content_id.
+  bodyContentId: string | null;
 }
 
 export function rowToArtifact(r: any): ArtifactRow {
@@ -177,6 +181,7 @@ export function rowToArtifact(r: any): ArtifactRow {
     tags: jsonColumn<string[]>(r.tags),
     outcomeUses: r.outcome_uses,
     outcomeSuccesses: r.outcome_successes,
+    bodyContentId: r.body_content_id ?? null,
     supersededBy: r.superseded_by ?? null,
     embedding: r.embedding == null ? null : jsonColumn<number[]>(r.embedding),
   };

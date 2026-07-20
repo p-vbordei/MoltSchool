@@ -157,6 +157,7 @@ describe("rowToArtifact", () => {
     outcome_successes: 3,
     superseded_by: null,
     embedding: null,
+    body_content_id: null,
   };
 
   it("maps snake_case columns with embedding:null", () => {
@@ -175,7 +176,13 @@ describe("rowToArtifact", () => {
       outcomeSuccesses: 3,
       supersededBy: null,
       embedding: null,
+      bodyContentId: null,
     });
+  });
+
+  it("maps body_content_id when present", () => {
+    const row = { ...base, body_content_id: "sha256:def" };
+    expect(rowToArtifact(row).bodyContentId).toBe("sha256:def");
   });
 
   it("maps embedding as number[] when present", () => {

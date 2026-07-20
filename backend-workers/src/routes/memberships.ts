@@ -16,8 +16,10 @@ import { NotFoundError, SignatureError, ValidationError } from "../errors.js";
 // 401 with FastAPI's raw HTTPException body (`{"detail": ...}`), same
 // divergence from the KindredError envelope as kindreds.ts's
 // ownerPubkeyOrUnauthorized — see that file's comment for the missing-header
-// simplification (422 not reproduced).
-function agentPubkeyOrUnauthorized(c: Context): Uint8Array | Response {
+// simplification (422 not reproduced). Exported — routers/ask.py's
+// `_parse_agent_pubkey` dependency has the identical shape, so ask.ts reuses
+// this instead of re-implementing it.
+export function agentPubkeyOrUnauthorized(c: Context): Uint8Array | Response {
   const header = c.req.header("x-agent-pubkey");
   if (header === undefined) {
     return c.json({ detail: "field required" }, 401);

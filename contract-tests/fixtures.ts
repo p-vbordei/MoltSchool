@@ -298,6 +298,20 @@ export async function listArtifacts(baseUrl: string, slug: string): Promise<Http
   return call(baseUrl, "GET", `/v1/kindreds/${slug}/artifacts`);
 }
 
+// --- Ask -----------------------------------------------------------------
+
+export async function askKindred(
+  baseUrl: string,
+  opts: { slug: string; agentKeypair: Keypair; query: string; k?: number; includePeerShared?: boolean },
+): Promise<HttpResult> {
+  const body: Record<string, unknown> = { query: opts.query };
+  if (opts.k !== undefined) body.k = opts.k;
+  if (opts.includePeerShared !== undefined) body.include_peer_shared = opts.includePeerShared;
+  return call(baseUrl, "POST", `/v1/kindreds/${encodeURIComponent(opts.slug)}/ask`, body, {
+    "x-agent-pubkey": opts.agentKeypair.pubkeyStr,
+  });
+}
+
 // --- Blessings ---------------------------------------------------------------
 
 /** Mirrors backend/src/kindred/api/schemas/blessings.py::AddBlessingReq +

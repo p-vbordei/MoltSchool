@@ -132,7 +132,7 @@ Expected: FAIL — cannot resolve `../src/index`.
     "@noble/hashes": "^2.2.0"
   },
   "devDependencies": {
-    "wrangler": "^3.90.0",
+    "wrangler": "3.99.0",
     "@cloudflare/vitest-pool-workers": "^0.5.0",
     "vitest": "^2.1.0",
     "typescript": "^5.7.2"
@@ -166,6 +166,12 @@ compatibility_flags = ["nodejs_compat"]
 # `wrangler secret put`. EMBEDDING_PROVIDER via [vars].
 [vars]
 EMBEDDING_PROVIDER = "openai"
+
+# NOTE: the Workers Rate Limiting binding `simple.period` accepts ONLY 10 or 60
+# (seconds) — arbitrary windows like 3600 are rejected by miniflare/edge. The
+# per-hour limits (contribute, install) therefore CANNOT use this binding as-is.
+# These three bindings are scaffold placeholders (period=60). Task 14 decides
+# the real mechanism for hour-windows (Neon-table counter or a Durable Object).
 
 [[unsafe.bindings]]
 name = "RL_ASK"

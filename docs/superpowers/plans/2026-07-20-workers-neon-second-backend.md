@@ -294,9 +294,12 @@ golden values from Python so they are authoritative, not guessed.)
 
 - [ ] **Step 3: Implement `src/crypto.ts`**
 
+Import paths are pinned to the installed majors (`@noble/hashes` v2 uses
+`.js`-suffixed subpaths; `@noble/ed25519` v3 signs out-of-box — no SHA-512 hook):
+
 ```ts
-import { sha256 } from "@noble/hashes/sha256";
-import { bytesToHex, hexToBytes, utf8ToBytes } from "@noble/hashes/utils";
+import { sha256 } from "@noble/hashes/sha2.js";
+import { bytesToHex, hexToBytes, utf8ToBytes } from "@noble/hashes/utils.js";
 import * as ed from "@noble/ed25519";
 
 export { bytesToHex, hexToBytes };
@@ -336,12 +339,10 @@ export function strToPubkey(s: string): Uint8Array {
 }
 ```
 
-Note: `@noble/ed25519` v3 needs a SHA-512 sync/async hook. In `src/crypto.ts`
-top-level, set it:
-```ts
-import { sha512 } from "@noble/hashes/sha512";
-ed.hashes.sha512 = sha512;
-```
+Note: `@noble/ed25519` v3.1.0 ships a default SHA-512 (`ed.hashes.sha512` is
+pre-populated) and signs/verifies out-of-box in both Node and workerd — do NOT
+set a hook and do NOT import `@noble/hashes/sha512` (that subpath does not exist
+in v2). Verified: `signAsync`/`verifyAsync` round-trip with no setup.
 
 - [ ] **Step 4: Run test to verify it passes**
 

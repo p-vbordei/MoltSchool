@@ -7,15 +7,22 @@
 // reserved-slug blocklist, same evaluation order, same invite-issuance
 // signature preimage.
 //
-// ponytail: append_event()/append_audit() calls in the Python services write
-// an internal audit trail (events/audit_log tables) that is never returned in
-// any HTTP response — not part of the HTTP contract this port targets, so
-// skipped here. Add if a future task asserts against those tables directly.
+// services/kindreds.py::create_kindred and ::mint_public_install_invite each
+// emit an event (kindred_created / public_install_invite_minted) that no HTTP
+// response ever surfaces — easy to dismiss as "internal audit trail, not part
+// of the contract" (and routers/invites.py's issue_invite genuinely has no
+// such call to mirror). But rollback.py replays a kindred's events strictly by
+// `seq`, so skipping an event here doesn't just drop an audit trail entry —
+// it shifts every LATER event's seq by one relative to FastAPI, silently
+// changing what a given up_to_seq reverts on this backend vs. that one. Both
+// emitted below for that reason (services/invites.py::issue_invite has no
+// such call, so that path needs nothing added).
 import { Hono, type Context } from "hono";
 import type { Env } from "../index.js";
 import { getSql, rowToKindred, byteaHex } from "../db.js";
 import { hexToBytes, verify, sign, canonicalJson, tokenUrlsafe, base64Decode } from "../crypto.js";
 import { ConflictError, NotFoundError, SignatureError, ValidationError } from "../errors.js";
+import { appendEvent } from "../audit.js";
 
 // Reserved to prevent day-one impersonation of first-party/trust-authority
 // identities. Verbatim copy of services/kindreds.py's RESERVED_SLUGS /
@@ -98,6 +105,7 @@ export function mountKindreds() {
       insert into kindreds (id, slug, display_name, description, created_by, bless_threshold, is_public, created_at)
       values (${id}, ${slug}, ${displayName}, ${description}, ${ownerId}, ${blessThreshold}, ${isPublic}, ${new Date().toISOString()})
     `;
+    await appendEvent(sql, id, "kindred_created", { slug, owner: ownerId });
     return c.json(
       {
         id,
@@ -157,6 +165,7 @@ export function mountKindreds() {
       insert into invites (id, kindred_id, issued_by, token, expires_at, max_uses, uses, revoked, issuer_sig, created_at)
       values (${inviteId}, ${k.id}, ${k.createdBy}, ${token}, ${expiresAt.toISOString()}, 1, 0, false, ${byteaHex(issuerSig)}, ${new Date().toISOString()})
     `;
+    await appendEvent(sql, k.id, "public_install_invite_minted", { token_prefix: token.slice(0, 8) });
 
     // request.base_url stripped of its trailing "/" — reproduced from the
     // request's own scheme+host so both backends render the same string for

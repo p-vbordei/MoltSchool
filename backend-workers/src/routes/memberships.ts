@@ -9,8 +9,9 @@
 import { Hono, type Context } from "hono";
 import type { Env } from "../index.js";
 import { getSql, rowToInvite, byteaHex } from "../db.js";
-import { strToPubkey, hexToBytes, verify, base64Decode } from "../crypto.js";
+import { strToPubkey, hexToBytes, bytesToHex, verify, base64Decode } from "../crypto.js";
 import { NotFoundError, SignatureError, ValidationError } from "../errors.js";
+import { appendEvent } from "../audit.js";
 
 // _parse_agent_pubkey (routers/memberships.py): malformed/missing header ->
 // 401 with FastAPI's raw HTTPException body (`{"detail": ...}`), same
@@ -73,6 +74,11 @@ export function mountMemberships() {
       values (${membershipId}, ${agentId}, ${inv.kindredId}, ${byteaHex(inv.issuerSig)}, ${byteaHex(acceptSig)}, ${new Date().toISOString()})
     `;
     await sql`update invites set uses = uses + 1 where id = ${inv.id}`;
+    // services/memberships.py::join_kindred emits this AFTER the insert —
+    // services/rollback.py::rollback_to replays it to undo a join, so this
+    // isn't just an audit trail: without it, rolling back past a join leaves
+    // the membership row in place on this backend but not on FastAPI's.
+    await appendEvent(sql, inv.kindredId, "member_joined", { agent_pubkey: bytesToHex(agentPubkey) });
 
     return c.json({ membership_id: membershipId, kindred_id: inv.kindredId }, 201);
   });
@@ -96,6 +102,10 @@ export function mountMemberships() {
     // leave_kindred deletes unconditionally (no rowcount check) — leaving a
     // kindred you're not a member of is a no-op 200, not an error.
     await sql`delete from memberships where agent_id = ${agentId} and kindred_id = ${kindredId}`;
+    // rollback_to treats member_left as an idempotent no-op on replay, but
+    // still needs the event ROW present to walk past — same reasoning as
+    // member_joined above.
+    await appendEvent(sql, kindredId, "member_left", { agent_pubkey: bytesToHex(agentPubkey) });
     return c.json({ ok: true });
   });
 

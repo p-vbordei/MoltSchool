@@ -53,8 +53,9 @@ export function ts(v: unknown): string {
   throw new Error(`ts: unsupported value type ${typeof v}`);
 }
 
-/** Parse a JSON column defensively: pass through if already parsed, JSON.parse if a string sneaks in. */
-function jsonColumn<T>(v: unknown): T {
+/** Parse a JSON column defensively: pass through if already parsed, JSON.parse if a string sneaks in.
+ * Exported — health.ts/outcomes.ts/rollback.ts all read JSON `payload` columns off audit_log/events. */
+export function jsonColumn<T>(v: unknown): T {
   return typeof v === "string" ? (JSON.parse(v) as T) : (v as T);
 }
 
@@ -184,5 +185,51 @@ export function rowToArtifact(r: any): ArtifactRow {
     bodyContentId: r.body_content_id ?? null,
     supersededBy: r.superseded_by ?? null,
     embedding: r.embedding == null ? null : jsonColumn<number[]>(r.embedding),
+  };
+}
+
+// Read-side row types for audit_log/events — outcomes.ts/health.ts/rollback.ts
+// read these tables directly (no write helper needed for audit_log beyond
+// audit.ts::appendAudit; events writes go through audit.ts::appendEvent).
+
+export interface AuditLogRow {
+  id: string;
+  kindredId: string;
+  agentPubkey: Uint8Array;
+  action: string;
+  payload: Record<string, any>;
+  seq: number;
+  createdAt: string;
+}
+
+export function rowToAuditLog(r: any): AuditLogRow {
+  return {
+    id: r.id,
+    kindredId: r.kindred_id,
+    agentPubkey: bytea(r.agent_pubkey),
+    action: r.action,
+    payload: jsonColumn<Record<string, any>>(r.payload),
+    seq: r.seq,
+    createdAt: ts(r.created_at),
+  };
+}
+
+export interface EventRow {
+  id: string;
+  kindredId: string;
+  seq: number;
+  eventType: string;
+  payload: Record<string, any>;
+  createdAt: string;
+}
+
+export function rowToEvent(r: any): EventRow {
+  return {
+    id: r.id,
+    kindredId: r.kindred_id,
+    seq: r.seq,
+    eventType: r.event_type,
+    payload: jsonColumn<Record<string, any>>(r.payload),
+    createdAt: ts(r.created_at),
   };
 }

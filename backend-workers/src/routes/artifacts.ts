@@ -12,6 +12,7 @@ import type { Env } from "../index.js";
 import { getSql, rowToArtifact, rowToKindred, byteaHex, type ArtifactRow } from "../db.js";
 import { strToPubkey, hexToBytes, bytesToHex, verify, computeContentId, base64Decode } from "../crypto.js";
 import { ConflictError, NotFoundError, SignatureError, ValidationError } from "../errors.js";
+import { appendEvent } from "../audit.js";
 
 // --- services/artifacts.py::ALLOWED_TYPES + regexes, copied verbatim -------
 const ALLOWED_TYPES = new Set([
@@ -128,37 +129,6 @@ function artifactOut(a: ArtifactRow, tier: string, blessingsCount: number, bless
     blessings_count: blessingsCount,
     bless_threshold: blessThreshold,
   };
-}
-
-// Mirrors services/audit.py::append_event's per-kindred seq allocation +
-// retry-on-collision. The Python implementation uses a SAVEPOINT + catch
-// IntegrityError, which relies on a single stateful DB session/transaction;
-// the neon HTTP driver has no such session across calls, so the equivalent
-// here is `INSERT ... ON CONFLICT (kindred_id, seq) DO NOTHING RETURNING id`
-// (same effect: a concurrent writer landing the same seq loses the race and
-// this call retries with a freshly computed seq), capped at the same 3
-// attempts.
-const MAX_SEQ_RETRIES = 3;
-
-async function appendEvent(
-  sql: ReturnType<typeof getSql>,
-  kindredId: string,
-  eventType: string,
-  payload: unknown,
-): Promise<void> {
-  for (let attempt = 0; attempt < MAX_SEQ_RETRIES; attempt++) {
-    const seqRows = await sql`select coalesce(max(seq), 0) + 1 as next from events where kindred_id = ${kindredId}`;
-    const seq = seqRows[0].next;
-    const id = crypto.randomUUID();
-    const inserted = await sql`
-      insert into events (id, kindred_id, seq, event_type, payload, created_at)
-      values (${id}, ${kindredId}, ${seq}, ${eventType}, ${JSON.stringify(payload)}, ${new Date().toISOString()})
-      on conflict (kindred_id, seq) do nothing
-      returning id
-    `;
-    if (inserted.length > 0) return;
-  }
-  throw new Error(`appendEvent: seq allocation failed after ${MAX_SEQ_RETRIES} attempts for kindred ${kindredId}`);
 }
 
 export function mountArtifacts() {

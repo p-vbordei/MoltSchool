@@ -298,6 +298,46 @@ export async function listArtifacts(baseUrl: string, slug: string): Promise<Http
   return call(baseUrl, "GET", `/v1/kindreds/${slug}/artifacts`);
 }
 
+// --- Outcomes --------------------------------------------------------------
+
+/** Mirrors backend/src/kindred/api/schemas/outcomes.py::ReportOutcomeReq —
+ * no signature involved, just an audit_id + result + optional notes/chosen_content_id. */
+export async function reportOutcome(
+  baseUrl: string,
+  opts: { auditId: string; result: string; notes?: string; chosenContentId?: string | null },
+): Promise<HttpResult> {
+  const body: Record<string, unknown> = { audit_id: opts.auditId, result: opts.result };
+  if (opts.notes !== undefined) body.notes = opts.notes;
+  if (opts.chosenContentId !== undefined) body.chosen_content_id = opts.chosenContentId;
+  return call(baseUrl, "POST", "/v1/ask/outcome", body);
+}
+
+// --- Network health ----------------------------------------------------------
+
+export async function getKindredHealth(
+  baseUrl: string,
+  opts: { slug: string; agentKeypair: Keypair },
+): Promise<HttpResult> {
+  return call(baseUrl, "GET", `/v1/kindreds/${encodeURIComponent(opts.slug)}/health`, undefined, {
+    "x-agent-pubkey": opts.agentKeypair.pubkeyStr,
+  });
+}
+
+// --- Rollback ----------------------------------------------------------------
+
+export async function rollbackKindred(
+  baseUrl: string,
+  opts: { slug: string; ownerPubkeyStr: string; upToSeq: number },
+): Promise<HttpResult> {
+  return call(
+    baseUrl,
+    "POST",
+    `/v1/kindreds/${encodeURIComponent(opts.slug)}/rollback`,
+    { up_to_seq: opts.upToSeq },
+    { "x-owner-pubkey": opts.ownerPubkeyStr },
+  );
+}
+
 // --- Ask -----------------------------------------------------------------
 
 export async function askKindred(

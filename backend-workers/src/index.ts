@@ -5,17 +5,22 @@ import { mountKindreds } from "./routes/kindreds.js";
 import { mountMemberships } from "./routes/memberships.js";
 import { mountArtifacts } from "./routes/artifacts.js";
 import { mountAsk } from "./routes/ask.js";
-
-type RateLimit = any;
+import { mountOutcomes } from "./routes/outcomes.js";
+import { mountHealth } from "./routes/health.js";
+import { mountRollback } from "./routes/rollback.js";
+import { rateLimit } from "./ratelimit.js";
 
 export type Env = {
   DATABASE_URL: string;
   OPENAI_API_KEY: string;
   FACILITATOR_SIGNING_KEY_HEX: string;
   EMBEDDING_PROVIDER: string;
-  RL_ASK: RateLimit;
-  RL_CONTRIBUTE: RateLimit;
-  RL_INSTALL: RateLimit;
+  // Same defaults as kindred.config.Settings's rate_limit_* fields — see
+  // src/ratelimit.ts. All optional; missing/invalid falls back to that
+  // default rather than failing the request.
+  RATE_LIMIT_ASK_PER_MIN?: string;
+  RATE_LIMIT_CONTRIBUTE_PER_HOUR?: string;
+  RATE_LIMIT_INSTALL_PER_HOUR?: string;
 };
 
 export type Variables = {
@@ -34,11 +39,19 @@ app.use("*", async (c, next) => {
   c.res.headers.set("x-request-id", rid);
 });
 
+// install_middleware (api/middleware.py): RequestIdMiddleware then
+// RateLimitMiddleware. Workers-only behavior (see src/ratelimit.ts) — no
+// cross-backend equality expected, just the same limits/envelope.
+app.use("*", rateLimit);
+
 app.get("/healthz", (c) => c.json({ status: "ok" }));
 app.route("/v1/users", mountUsers());
 app.route("/v1/kindreds", mountKindreds());
 app.route("/v1/kindreds", mountArtifacts());
 app.route("/v1/kindreds", mountAsk());
+app.route("/v1/kindreds", mountHealth());
+app.route("/v1/kindreds", mountRollback());
+app.route("/v1/ask", mountOutcomes());
 app.route("/v1", mountMemberships());
 
 // Shared error envelope: `{"error": <ErrorName>, "message": <msg>}`, mirroring

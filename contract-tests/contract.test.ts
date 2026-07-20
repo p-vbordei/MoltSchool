@@ -12,7 +12,8 @@
 // bodies across describe blocks, and it costs nothing today with a single backend —
 // once backend-workers is added to BACKENDS, the exact same assertions start
 // catching real drift.
-import { describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
+import { randomUUID } from "node:crypto";
 import { neon } from "@neondatabase/serverless";
 import * as crypto from "./crypto.js";
 import {
@@ -22,6 +23,7 @@ import {
   buildRepoRefArtifact,
   createKindred,
   getKindredBySlug,
+  getKindredHealth,
   getUserByPubkey,
   installKindred,
   issueInvite,
@@ -30,6 +32,8 @@ import {
   listArtifacts,
   registerAgent,
   registerUser,
+  reportOutcome,
+  rollbackKindred,
   runFullFlow,
   uniqueSuffix,
   uploadArtifact,
@@ -54,6 +58,20 @@ if (BACKENDS.length === 0) {
 // share. Every other assertion in this suite is pure HTTP and runs with or
 // without this var set.
 const TEST_DATABASE_URL = process.env.TEST_DATABASE_URL;
+
+// backend-workers/src/ratelimit.ts's /install limiter is keyed by CLIENT IP,
+// not pubkey/kindred, and its counter table (rate_limit_counters) persists in
+// the shared Neon DB across suite runs. Without this, re-running the suite
+// twice within the same clock hour leaves the "install:<ip>" bucket already
+// past its limit, and the PRE-EXISTING /install assertions below (unrelated
+// to Task 14) start seeing a stale 429 instead of their expected 200/403.
+// Best-effort: only runs when TEST_DATABASE_URL is set, same gating as the
+// direct-DB check further down.
+beforeAll(async () => {
+  if (!TEST_DATABASE_URL) return;
+  const sql = neon(TEST_DATABASE_URL);
+  await sql`delete from rate_limit_counters`;
+});
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 // Loose ISO-8601 prefix: the two backends may format the offset differently
@@ -630,5 +648,357 @@ describe.each(BACKENDS)("contract @ %s", (baseUrl) => {
       provenance: [],
       blocked_injection: false,
     });
+  });
+
+  // --- POST /v1/ask/outcome -------------------------------------------------
+
+  it("POST /v1/ask/outcome: crediting a real /ask audit bumps outcome_uses/outcome_successes identically both sides", async () => {
+    const owner = await registerUser(baseUrl);
+    expect(owner.status).toBe(201);
+    const agent = await registerAgent(baseUrl, { userId: owner.body.id, ownerKeypair: owner.keypair });
+    expect(agent.status).toBe(201);
+    // bless_threshold: 1 so a single self-bless flips the artifact to
+    // class-blessed — otherwise the default include_peer_shared=false would
+    // drop it from /ask's results and artifact_ids_returned would be empty.
+    const created = await createKindred(baseUrl, { ownerPubkeyStr: owner.keypair.pubkeyStr, blessThreshold: 1 });
+    expect(created.status).toBe(201);
+    const invited = await issueInvite(baseUrl, { slug: created.slug, kindredId: created.body.id, ownerKeypair: owner.keypair });
+    expect(invited.status).toBe(201);
+    const joined = await joinKindred(baseUrl, { token: invited.body.token, agentKeypair: agent.agentKeypair });
+    expect(joined.status).toBe(201);
+
+    const logicalName = `outcome-${uniqueSuffix()}`;
+    const artifact = buildArtifact({ kindredId: created.body.id, logicalName });
+    const uploaded = await uploadArtifact(baseUrl, { slug: created.slug, authorKeypair: agent.agentKeypair, artifact });
+    expect(uploaded.status).toBe(201);
+    const blessed = await blessArtifact(baseUrl, { slug: created.slug, contentId: artifact.contentId, signerKeypair: agent.agentKeypair });
+    expect(blessed.status).toBe(201);
+
+    const asked = await askKindred(baseUrl, { slug: created.slug, agentKeypair: agent.agentKeypair, query: logicalName });
+    expect(asked.status).toBe(200);
+    expect(asked.body.artifacts).toEqual([expect.objectContaining({ content_id: artifact.contentId })]);
+
+    const reported = await reportOutcome(baseUrl, {
+      auditId: asked.body.audit_id,
+      result: "success",
+      chosenContentId: artifact.contentId,
+    });
+    expect(reported.status).toBe(200);
+    expect(reported.body).toEqual({ ok: true });
+
+    const listed = await listArtifacts(baseUrl, created.slug);
+    expect(listed.status).toBe(200);
+    expect(listed.body).toEqual([
+      { ...uploaded.body, tier: "class-blessed", blessings_count: 1, outcome_uses: 1, outcome_successes: 1 },
+    ]);
+  });
+
+  it("POST /v1/ask/outcome error case: invalid result value -> same ValidationError both sides", async () => {
+    // audit_id doesn't even need to exist — report_outcome validates `result`
+    // BEFORE looking the audit row up, so a syntactically-valid-but-unknown
+    // audit_id still surfaces the result error, not a 404. Exercises the
+    // exact same ORDER FastAPI's reference uses.
+    const reported = await reportOutcome(baseUrl, { auditId: randomUUID(), result: "not-a-real-result" });
+    expect(reported.status).toBe(400);
+    expect(reported.body).toEqual({
+      error: "ValidationError",
+      message: "invalid outcome result: 'not-a-real-result'",
+    });
+  });
+
+  it("POST /v1/ask/outcome error case: chosen_content_id not in the audit's returned set -> same ValidationError both sides", async () => {
+    const owner = await registerUser(baseUrl);
+    expect(owner.status).toBe(201);
+    const agent = await registerAgent(baseUrl, { userId: owner.body.id, ownerKeypair: owner.keypair });
+    expect(agent.status).toBe(201);
+    const created = await createKindred(baseUrl, { ownerPubkeyStr: owner.keypair.pubkeyStr, blessThreshold: 1 });
+    expect(created.status).toBe(201);
+    const invited = await issueInvite(baseUrl, { slug: created.slug, kindredId: created.body.id, ownerKeypair: owner.keypair });
+    expect(invited.status).toBe(201);
+    const joined = await joinKindred(baseUrl, { token: invited.body.token, agentKeypair: agent.agentKeypair });
+    expect(joined.status).toBe(201);
+
+    const logicalName = `outcome-bad-chosen-${uniqueSuffix()}`;
+    const artifact = buildArtifact({ kindredId: created.body.id, logicalName });
+    const uploaded = await uploadArtifact(baseUrl, { slug: created.slug, authorKeypair: agent.agentKeypair, artifact });
+    expect(uploaded.status).toBe(201);
+    const blessed = await blessArtifact(baseUrl, { slug: created.slug, contentId: artifact.contentId, signerKeypair: agent.agentKeypair });
+    expect(blessed.status).toBe(201);
+
+    const asked = await askKindred(baseUrl, { slug: created.slug, agentKeypair: agent.agentKeypair, query: logicalName });
+    expect(asked.status).toBe(200);
+    expect(asked.body.artifacts.length).toBe(1);
+
+    const bogusContentId = "sha256:" + "f".repeat(64);
+    const reported = await reportOutcome(baseUrl, {
+      auditId: asked.body.audit_id,
+      result: "success",
+      chosenContentId: bogusContentId,
+    });
+    expect(reported.status).toBe(400);
+    expect(reported.body).toEqual({
+      error: "ValidationError",
+      message: `chosen_content_id '${bogusContentId}' was not in audit's returned set`,
+    });
+  });
+
+  it("POST /v1/ask/outcome error case: unknown audit_id -> same 404 both sides", async () => {
+    const unknownId = randomUUID();
+    const reported = await reportOutcome(baseUrl, { auditId: unknownId, result: "success" });
+    expect(reported.status).toBe(404);
+    expect(reported.body).toEqual({ error: "NotFoundError", message: `audit ${unknownId} not found` });
+  });
+
+  // --- GET /v1/kindreds/{slug}/health ---------------------------------------
+
+  it("GET /v1/kindreds/{slug}/health: fresh kindred -> identical zero-state body both sides (normalize only generated_at)", async () => {
+    const fx = await runFullFlow(baseUrl);
+    const health = await getKindredHealth(baseUrl, { slug: fx.slug, agentKeypair: fx.agent });
+    expect(health.status).toBe(200);
+    expect(health.body).toEqual({
+      kindred_slug: fx.slug,
+      generated_at: aTimestamp(),
+      retrieval_utility: {
+        total_asks: 0,
+        total_outcomes: 0,
+        success_rate: 0,
+        mean_rank_of_chosen: 0,
+        top1_precision: 0,
+      },
+      ttfur: { sample_size: 0, p50_seconds: null, p90_seconds: null },
+      trust_propagation: { promoted_artifacts: 0, p50_seconds: null, p90_seconds: null },
+      staleness_cost: { shadow_hits_last_7d: 0, expiring_soon_hits_last_7d: 0 },
+    });
+  });
+
+  it("GET /v1/kindreds/{slug}/health: aggregates asks/outcomes deterministically, identical both sides", async () => {
+    const owner = await registerUser(baseUrl);
+    expect(owner.status).toBe(201);
+    const agent = await registerAgent(baseUrl, { userId: owner.body.id, ownerKeypair: owner.keypair });
+    expect(agent.status).toBe(201);
+    const created = await createKindred(baseUrl, { ownerPubkeyStr: owner.keypair.pubkeyStr, blessThreshold: 1 });
+    expect(created.status).toBe(201);
+    const invited = await issueInvite(baseUrl, { slug: created.slug, kindredId: created.body.id, ownerKeypair: owner.keypair });
+    expect(invited.status).toBe(201);
+    const joined = await joinKindred(baseUrl, { token: invited.body.token, agentKeypair: agent.agentKeypair });
+    expect(joined.status).toBe(201);
+
+    const logicalName = `health-agg-${uniqueSuffix()}`;
+    const artifact = buildArtifact({ kindredId: created.body.id, logicalName });
+    const uploaded = await uploadArtifact(baseUrl, { slug: created.slug, authorKeypair: agent.agentKeypair, artifact });
+    expect(uploaded.status).toBe(201);
+    const blessed = await blessArtifact(baseUrl, { slug: created.slug, contentId: artifact.contentId, signerKeypair: agent.agentKeypair });
+    expect(blessed.status).toBe(201);
+
+    const asked1 = await askKindred(baseUrl, { slug: created.slug, agentKeypair: agent.agentKeypair, query: logicalName });
+    expect(asked1.status).toBe(200);
+    const asked2 = await askKindred(baseUrl, { slug: created.slug, agentKeypair: agent.agentKeypair, query: logicalName });
+    expect(asked2.status).toBe(200);
+
+    const out1 = await reportOutcome(baseUrl, { auditId: asked1.body.audit_id, result: "success", chosenContentId: artifact.contentId });
+    expect(out1.status).toBe(200);
+    const out2 = await reportOutcome(baseUrl, { auditId: asked2.body.audit_id, result: "fail" });
+    expect(out2.status).toBe(200);
+
+    const health = await getKindredHealth(baseUrl, { slug: created.slug, agentKeypair: agent.agentKeypair });
+    expect(health.status).toBe(200);
+    expect(health.body.kindred_slug).toBe(created.slug);
+    // Deterministic, wall-clock-independent aggregates -> exact cross-backend equality.
+    expect(health.body.retrieval_utility).toEqual({
+      total_asks: 2,
+      total_outcomes: 2,
+      success_rate: 0.5, // 1 success (out1) of 2 outcomes
+      mean_rank_of_chosen: 0, // the one success outcome chose the (only, rank-0) artifact
+      top1_precision: 1, // that rank was 0
+    });
+    expect(health.body.staleness_cost).toEqual({ shadow_hits_last_7d: 0, expiring_soon_hits_last_7d: 0 });
+    expect(health.body.trust_propagation.promoted_artifacts).toBe(1);
+    expect(health.body.ttfur.sample_size).toBe(1);
+    // p50_seconds/p90_seconds measure a WALL-CLOCK delta (artifact create ->
+    // blessing; membership join -> first success) — genuinely per-run/per-
+    // backend timing, not a value either side can be expected to reproduce
+    // byte-for-byte (like generated_at). What IS a real, deterministic,
+    // implementation-independent invariant: with exactly one sample, p50 and
+    // p90 must be the SAME single value (the percentile-selection logic
+    // always picks index 0 out of 1), and it must be a real elapsed-seconds
+    // number, not null.
+    expect(typeof health.body.trust_propagation.p50_seconds).toBe("number");
+    expect(health.body.trust_propagation.p50_seconds).toBe(health.body.trust_propagation.p90_seconds);
+    expect(typeof health.body.ttfur.p50_seconds).toBe("number");
+    expect(health.body.ttfur.p50_seconds).toBe(health.body.ttfur.p90_seconds);
+  });
+
+  it("GET /v1/kindreds/{slug}/health error case: non-member agent -> same 403 both sides", async () => {
+    const owner = await registerUser(baseUrl);
+    expect(owner.status).toBe(201);
+    const created = await createKindred(baseUrl, { ownerPubkeyStr: owner.keypair.pubkeyStr });
+    expect(created.status).toBe(201);
+    const stranger = await crypto.generateKeypair(); // never registered, never joined
+
+    const health = await getKindredHealth(baseUrl, { slug: created.slug, agentKeypair: stranger });
+    expect(health.status).toBe(403);
+    expect(health.body).toEqual({ error: "UnauthorizedError", message: "agent is not a member of this kindred" });
+  });
+
+  // --- POST /v1/kindreds/{slug}/rollback ------------------------------------
+
+  it("POST /v1/kindreds/{slug}/rollback: undoes artifact upload/bless, then (rolled back further) the membership join — identical body both sides", async () => {
+    const owner = await registerUser(baseUrl);
+    expect(owner.status).toBe(201);
+    const agent = await registerAgent(baseUrl, { userId: owner.body.id, ownerKeypair: owner.keypair });
+    expect(agent.status).toBe(201);
+    const created = await createKindred(baseUrl, { ownerPubkeyStr: owner.keypair.pubkeyStr, blessThreshold: 1 });
+    expect(created.status).toBe(201);
+    const invited = await issueInvite(baseUrl, { slug: created.slug, kindredId: created.body.id, ownerKeypair: owner.keypair });
+    expect(invited.status).toBe(201);
+    const joined = await joinKindred(baseUrl, { token: invited.body.token, agentKeypair: agent.agentKeypair });
+    // Event seq chain for a fresh kindred taking exactly this path
+    // (create -> issue_invite [emits nothing] -> join): 1=kindred_created
+    // (services/kindreds.py::create_kindred — emitted on EVERY create, not
+    // just the public-install path), 2=member_joined.
+    expect(joined.status).toBe(201);
+
+    const artifact = buildArtifact({ kindredId: created.body.id, logicalName: `rollback-${uniqueSuffix()}` });
+    const uploaded = await uploadArtifact(baseUrl, { slug: created.slug, authorKeypair: agent.agentKeypair, artifact });
+    expect(uploaded.status).toBe(201); // artifact_uploaded -> event seq 3
+    const blessed = await blessArtifact(baseUrl, { slug: created.slug, contentId: artifact.contentId, signerKeypair: agent.agentKeypair });
+    expect(blessed.status).toBe(201); // artifact_blessed -> event seq 4
+
+    const beforeRollback = await listArtifacts(baseUrl, created.slug);
+    expect(beforeRollback.body).toEqual([{ ...uploaded.body, tier: "class-blessed", blessings_count: 1 }]);
+
+    // Roll back to seq 2: undoes the blessing + the upload; kindred_created
+    // (1) and member_joined (2) survive.
+    const rolledBackToUpload = await rollbackKindred(baseUrl, { slug: created.slug, ownerPubkeyStr: owner.keypair.pubkeyStr, upToSeq: 2 });
+    expect(rolledBackToUpload.status).toBe(200);
+    expect(rolledBackToUpload.body).toEqual({ rolled_back_to: 2 });
+
+    const afterUploadRollback = await listArtifacts(baseUrl, created.slug);
+    expect(afterUploadRollback.status).toBe(200);
+    expect(afterUploadRollback.body).toEqual([]);
+
+    // Membership is still intact -> ask still succeeds (not 403).
+    const stillMember = await askKindred(baseUrl, { slug: created.slug, agentKeypair: agent.agentKeypair, query: "anything" });
+    expect(stillMember.status).toBe(200);
+
+    // Roll back to seq 1: also undoes the membership join (seq 2).
+    const rolledBackToJoin = await rollbackKindred(baseUrl, { slug: created.slug, ownerPubkeyStr: owner.keypair.pubkeyStr, upToSeq: 1 });
+    expect(rolledBackToJoin.status).toBe(200);
+    expect(rolledBackToJoin.body).toEqual({ rolled_back_to: 1 });
+
+    const noLongerMember = await askKindred(baseUrl, { slug: created.slug, agentKeypair: agent.agentKeypair, query: "anything" });
+    expect(noLongerMember.status).toBe(403);
+    expect(noLongerMember.body).toEqual({ error: "UnauthorizedError", message: "agent is not a member of this kindred" });
+  });
+
+  it("POST /v1/kindreds/{slug}/rollback error case: malformed X-Owner-Pubkey -> 401 raw detail body both sides", async () => {
+    const owner = await registerUser(baseUrl);
+    expect(owner.status).toBe(201);
+    const created = await createKindred(baseUrl, { ownerPubkeyStr: owner.keypair.pubkeyStr });
+    expect(created.status).toBe(201);
+
+    const res = await fetch(`${baseUrl}/v1/kindreds/${created.slug}/rollback`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-owner-pubkey": "not-ed25519-format" },
+      body: JSON.stringify({ up_to_seq: 0 }),
+    });
+    expect(res.status).toBe(401);
+    expect(await res.json()).toEqual({ detail: "expected ed25519:hex prefix" });
+  });
+});
+
+// --- Task 14: rate limiting — Workers-only, no cross-backend equality asserted ---
+//
+// FastAPI's in-memory sliding-window buckets and backend-workers' Neon-table
+// fixed-window counters (src/ratelimit.ts) are deliberately different
+// mechanisms (see task-13-14-brief.md) — these assertions run ONLY against
+// WORKERS_BASE_URL, never inside the describe.each(BACKENDS) block above,
+// and are skipped entirely if that env var isn't set.
+const WORKERS_BASE_URL = process.env.WORKERS_BASE_URL;
+
+describe.skipIf(!WORKERS_BASE_URL)("rate limiting (Task 14) — Workers-only", () => {
+  const baseUrl = WORKERS_BASE_URL as string;
+
+  it("POST .../artifacts (contribute): 11th request within the hour -> 429 RateLimit envelope, byte-for-byte", async () => {
+    // services/artifacts.py::upload_artifact takes author_pubkey from the
+    // BODY, not a header, and NO real client
+    // (cli/src/kindred_client/api_client.py::upload_artifact) ever sends an
+    // x-agent-pubkey header on this endpoint — but middleware.py's dispatch()
+    // short-circuits to call_next() whenever NEITHER pubkey header is
+    // present, before _classify() ever runs. So this limit is only reachable
+    // if a caller adds that header anyway; exercised explicitly here (a
+    // fetch() with an added x-agent-pubkey header, not the shared
+    // uploadArtifact() fixture, which intentionally mirrors the real
+    // header-less client and would never trip this bucket).
+    const owner = await registerUser(baseUrl);
+    expect(owner.status).toBe(201);
+    const agent = await registerAgent(baseUrl, { userId: owner.body.id, ownerKeypair: owner.keypair });
+    expect(agent.status).toBe(201);
+    const created = await createKindred(baseUrl, { ownerPubkeyStr: owner.keypair.pubkeyStr });
+    expect(created.status).toBe(201);
+
+    const artifact = buildArtifact({ kindredId: created.body.id, logicalName: `rl-contribute-${uniqueSuffix()}` });
+    const sig = crypto.bytesToHex(
+      await crypto.sign(agent.agentKeypair.skHex, crypto.utf8ToBytes(artifact.contentId)),
+    );
+    const requestBody = JSON.stringify({
+      metadata: artifact.metadata,
+      body_b64: Buffer.from(artifact.bodyBytes).toString("base64"),
+      author_pubkey: agent.agentKeypair.pubkeyStr,
+      author_sig: sig,
+    });
+    // Same envelope every request (content-addressed, idempotent) — the
+    // middleware counts the HIT regardless of what the route does with it.
+    const post = () =>
+      fetch(`${baseUrl}/v1/kindreds/${created.slug}/artifacts`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-agent-pubkey": agent.agentKeypair.pubkeyStr },
+        body: requestBody,
+      });
+
+    for (let i = 0; i < 10; i++) {
+      const r = await post();
+      expect(r.status).toBe(201);
+    }
+    const denied = await post();
+    expect(denied.status).toBe(429);
+    expect(await denied.json()).toEqual({ error: "RateLimit", message: "exceeded 10/3600s" });
+  });
+
+  it("POST .../ask: 31st request within the minute -> 429 RateLimit envelope, byte-for-byte", async () => {
+    const fx = await runFullFlow(baseUrl); // fresh agent keypair -> fresh "ask:<pubkey>" bucket
+    for (let i = 0; i < 30; i++) {
+      const r = await askKindred(baseUrl, { slug: fx.slug, agentKeypair: fx.agent, query: "anything" });
+      expect(r.status).toBe(200);
+    }
+    const denied = await askKindred(baseUrl, { slug: fx.slug, agentKeypair: fx.agent, query: "anything" });
+    expect(denied.status).toBe(429);
+    expect(denied.body).toEqual({ error: "RateLimit", message: "exceeded 30/60s" });
+  });
+
+  it("POST .../install: exceeding the per-client-IP hourly limit -> 429 RateLimit envelope, byte-for-byte", async () => {
+    // Keyed by client IP, not pubkey/kindred — every /install call this test
+    // PROCESS makes (across every test in this file, and every prior run
+    // against the same persistent counter table within the same clock hour)
+    // shares one bucket. So rather than assert "exactly the 21st call is
+    // denied" (fragile against leftover state), fire comfortably past the
+    // default limit of 20 and require at least one exact 429 to show up.
+    const owner = await registerUser(baseUrl);
+    expect(owner.status).toBe(201);
+    const created = await createKindred(baseUrl, { ownerPubkeyStr: owner.keypair.pubkeyStr, isPublic: true });
+    expect(created.status).toBe(201);
+
+    const results = [];
+    for (let i = 0; i < 25; i++) {
+      results.push(await installKindred(baseUrl, created.slug));
+    }
+    const denied = results.filter((r) => r.status === 429);
+    expect(denied.length).toBeGreaterThan(0);
+    for (const d of denied) {
+      expect(d.body).toEqual({ error: "RateLimit", message: "exceeded 20/3600s" });
+    }
+    for (const r of results) {
+      if (r.status !== 429) expect(r.status).toBe(200);
+    }
   });
 });

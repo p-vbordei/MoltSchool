@@ -43,6 +43,10 @@ test code.
   agent-signed invite issuance/redemption)
 - `POST /v1/kindreds/{slug}/artifacts`, `GET /v1/kindreds/{slug}/artifacts`
   (content-addressed upload + idempotent re-upload + list round-trip)
+- `POST /v1/kindreds/{slug}/ask` (retrieval + policy + framing + audit)
+- `POST /v1/ask/outcome` (outcome telemetry -> `outcome_uses`/`outcome_successes`)
+- `GET /v1/kindreds/{slug}/health` (network-health aggregates — floats/percentiles)
+- `POST /v1/kindreds/{slug}/rollback` (event-log replay/undo)
 
 ## Running against FastAPI
 
@@ -74,3 +78,21 @@ BACKENDS=http://127.0.0.1:8000,http://127.0.0.1:8787 npx vitest run
 
 Both backends must point at the same shared Postgres for this to be a
 meaningful drift check.
+
+## Rate limiting (Workers-only)
+
+`backend-workers/src/ratelimit.ts` has no FastAPI counterpart worth asserting
+cross-backend equality against (different mechanisms entirely — see
+`.superpowers/sdd/task-13-14-brief.md`). Its assertions are gated behind a
+separate env var and skipped unless it's set:
+
+```bash
+WORKERS_BASE_URL=http://127.0.0.1:8787 BACKENDS=... npx vitest run
+```
+
+These tests deliberately exceed the default `/install` per-IP hourly limit,
+which persists in the shared `rate_limit_counters` table across runs within
+the same clock hour — a `beforeAll` (gated on `TEST_DATABASE_URL`, same as
+the direct-DB check above) clears that table at suite start so a rate-limit
+run doesn't leave the pre-existing `/install` assertions flaky for the rest
+of the hour.

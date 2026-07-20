@@ -4,24 +4,14 @@ compatibility_date = "2025-07-01"
 compatibility_flags = ["nodejs_compat"]
 
 # DATABASE_URL, OPENAI_API_KEY, FACILITATOR_SIGNING_KEY_HEX set via
-# `wrangler secret put`. EMBEDDING_PROVIDER via [vars].
+# `wrangler secret put`. EMBEDDING_PROVIDER + rate limits via [vars].
+#
+# Rate limiting (src/ratelimit.ts) is backed by a Neon counter table, not the
+# Workers native Rate Limiting binding: that binding's `simple.period` only
+# accepts 10 or 60 seconds, so the per-HOUR contribute/install limits below
+# aren't expressible with it.
 [vars]
 EMBEDDING_PROVIDER = "openai"
-
-[[unsafe.bindings]]
-name = "RL_ASK"
-type = "ratelimit"
-namespace_id = "1001"
-simple = { limit = 30, period = 60 }
-
-[[unsafe.bindings]]
-name = "RL_CONTRIBUTE"
-type = "ratelimit"
-namespace_id = "1002"
-simple = { limit = 10, period = 60 }
-
-[[unsafe.bindings]]
-name = "RL_INSTALL"
-type = "ratelimit"
-namespace_id = "1003"
-simple = { limit = 20, period = 60 }
+RATE_LIMIT_ASK_PER_MIN = "30"
+RATE_LIMIT_CONTRIBUTE_PER_HOUR = "10"
+RATE_LIMIT_INSTALL_PER_HOUR = "20"

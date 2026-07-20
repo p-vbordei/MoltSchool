@@ -51,3 +51,30 @@ export async function appendAudit(
   }
   throw new Error(`appendAudit: seq allocation failed after ${MAX_SEQ_RETRIES} attempts for kindred ${opts.kindredId}`);
 }
+
+// Ports services/audit.py::append_event — the Event-table (write-ahead log
+// for rollback) counterpart to append_audit above, same per-kindred seq
+// allocation + retry-on-collision scheme. Originally written inline in
+// routes/artifacts.ts (the first caller); moved here — alongside
+// append_audit, exactly as services/audit.py keeps both in one module — once
+// outcomes.ts/memberships.ts needed it too.
+export async function appendEvent(
+  sql: ReturnType<typeof getSql>,
+  kindredId: string,
+  eventType: string,
+  payload: unknown,
+): Promise<void> {
+  for (let attempt = 0; attempt < MAX_SEQ_RETRIES; attempt++) {
+    const seqRows = await sql`select coalesce(max(seq), 0) + 1 as next from events where kindred_id = ${kindredId}`;
+    const seq = seqRows[0].next;
+    const id = crypto.randomUUID();
+    const inserted = await sql`
+      insert into events (id, kindred_id, seq, event_type, payload, created_at)
+      values (${id}, ${kindredId}, ${seq}, ${eventType}, ${JSON.stringify(payload)}, ${new Date().toISOString()})
+      on conflict (kindred_id, seq) do nothing
+      returning id
+    `;
+    if (inserted.length > 0) return;
+  }
+  throw new Error(`appendEvent: seq allocation failed after ${MAX_SEQ_RETRIES} attempts for kindred ${kindredId}`);
+}

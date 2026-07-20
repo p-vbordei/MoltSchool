@@ -19,6 +19,10 @@ import {
   createKindred,
   getKindredBySlug,
   getUserByPubkey,
+  installKindred,
+  issueInvite,
+  joinKindred,
+  leaveKindred,
   listArtifacts,
   registerAgent,
   registerUser,
@@ -210,5 +214,104 @@ describe.each(BACKENDS)("contract @ %s", (baseUrl) => {
     const listed = await listArtifacts(baseUrl, fx.slug);
     expect(listed.status).toBe(200);
     expect(listed.body).toEqual([uploaded.body]);
+  });
+
+  it("POST /v1/kindreds/{slug}/install: public kindred mints a one-time, real invite", async () => {
+    const owner = await registerUser(baseUrl);
+    expect(owner.status).toBe(201);
+    const created = await createKindred(baseUrl, { ownerPubkeyStr: owner.keypair.pubkeyStr, isPublic: true });
+    expect(created.status).toBe(201);
+
+    const installed = await installKindred(baseUrl, created.slug);
+    expect(installed.status).toBe(200);
+    const expectedPrefix = `${baseUrl}/k/${created.slug}?inv=`;
+    expect(installed.body).toEqual({
+      invite_url: expect.stringMatching(new RegExp(`^${expectedPrefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}.+$`)),
+      expires_at: aTimestamp(),
+    });
+    const token = (installed.body.invite_url as string).slice(expectedPrefix.length);
+
+    // Prove it's a REAL, usable invite (not just shape-valid) by redeeming it.
+    const agent = await crypto.generateKeypair();
+    const joined = await joinKindred(baseUrl, { token, agentKeypair: agent });
+    // The joining agent was never registered via POST /v1/users/{id}/agents,
+    // so redemption fails at the agent-lookup step — 404, not 201. That 404 is
+    // itself proof the token round-tripped: an unknown/garbage token would
+    // fail earlier, at get_invite_by_token, with the same status but a
+    // different message.
+    expect(joined.status).toBe(404);
+    expect(joined.body).toEqual({ error: "NotFoundError", message: "agent not found by pubkey" });
+  });
+
+  it("POST /v1/kindreds/{slug}/install error case: private kindred -> 403 raw detail body", async () => {
+    const owner = await registerUser(baseUrl);
+    expect(owner.status).toBe(201);
+    const created = await createKindred(baseUrl, { ownerPubkeyStr: owner.keypair.pubkeyStr, isPublic: false });
+    expect(created.status).toBe(201);
+
+    const installed = await installKindred(baseUrl, created.slug);
+    expect(installed.status).toBe(403);
+    // Raw HTTPException body (`{"detail": ...}`), NOT the KindredError
+    // envelope — routers/kindreds.py::install raises HTTPException directly.
+    expect(installed.body).toEqual({ detail: "kindred is not public" });
+  });
+
+  it("GET /v1/kindreds/{unknown-slug} error case: 404 NotFoundError shape", async () => {
+    const fetched = await getKindredBySlug(baseUrl, `nonexistent-${uniqueSuffix()}`);
+    expect(fetched.status).toBe(404);
+    expect(fetched.body).toEqual({ error: "NotFoundError", message: expect.any(String) });
+  });
+
+  it("POST /v1/kindreds error case: reserved slug -> same ValidationError both sides", async () => {
+    const owner = await registerUser(baseUrl);
+    expect(owner.status).toBe(201);
+    // "kindred" is an exact-match reserved slug (services/kindreds.py::RESERVED_SLUGS) —
+    // static blocklist, unaffected by whatever else exists in the shared DB.
+    const created = await createKindred(baseUrl, { ownerPubkeyStr: owner.keypair.pubkeyStr, slug: "kindred" });
+    expect(created.status).toBe(400);
+    expect(created.body).toEqual({ error: "ValidationError", message: "reserved slug: 'kindred'" });
+  });
+
+  it("POST /v1/kindreds error case: malformed X-Owner-Pubkey -> 401 raw detail body", async () => {
+    const res = await fetch(`${baseUrl}/v1/kindreds`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-owner-pubkey": "not-ed25519-format" },
+      body: JSON.stringify({ slug: `contract-${uniqueSuffix()}`, display_name: "X" }),
+    });
+    expect(res.status).toBe(401);
+    // require_owner_pubkey (api/deps.py) raises HTTPException directly -> raw
+    // `{"detail": ...}` body, not the KindredError envelope.
+    expect(await res.json()).toEqual({ detail: "expected ed25519:hex prefix" });
+  });
+
+  it("POST /v1/join error case: expired invite -> same ValidationError both sides", async () => {
+    const owner = await registerUser(baseUrl);
+    expect(owner.status).toBe(201);
+    const created = await createKindred(baseUrl, { ownerPubkeyStr: owner.keypair.pubkeyStr });
+    expect(created.status).toBe(201);
+
+    // No `ge` constraint on expires_in_days in either backend's schema — a
+    // negative value mints an invite that is already expired at issuance,
+    // exercising the same "expired" path a naturally-aged invite would hit,
+    // without needing to wait or manipulate the DB directly.
+    const invited = await issueInvite(baseUrl, {
+      slug: created.slug,
+      kindredId: created.body.id,
+      ownerKeypair: owner.keypair,
+      expiresInDays: -1,
+    });
+    expect(invited.status).toBe(201);
+
+    const agent = await crypto.generateKeypair();
+    const joined = await joinKindred(baseUrl, { token: invited.body.token, agentKeypair: agent });
+    expect(joined.status).toBe(400);
+    expect(joined.body).toEqual({ error: "ValidationError", message: "invite expired" });
+  });
+
+  it("POST /v1/kindreds/{slug}/leave: removes membership", async () => {
+    const fx = await runFullFlow(baseUrl);
+    const left = await leaveKindred(baseUrl, { slug: fx.slug, agentKeypair: fx.agent });
+    expect(left.status).toBe(200);
+    expect(left.body).toEqual({ ok: true });
   });
 });

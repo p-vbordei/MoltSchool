@@ -198,6 +198,19 @@ export async function joinKindred(
   });
 }
 
+export async function installKindred(baseUrl: string, slug: string): Promise<HttpResult> {
+  return call(baseUrl, "POST", `/v1/kindreds/${encodeURIComponent(slug)}/install`);
+}
+
+export async function leaveKindred(
+  baseUrl: string,
+  opts: { slug: string; agentKeypair: Keypair },
+): Promise<HttpResult> {
+  return call(baseUrl, "POST", `/v1/kindreds/${encodeURIComponent(opts.slug)}/leave`, undefined, {
+    "x-agent-pubkey": opts.agentKeypair.pubkeyStr,
+  });
+}
+
 // --- Artifacts -------------------------------------------------------------
 
 export interface BuiltArtifact {

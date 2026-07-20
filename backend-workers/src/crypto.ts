@@ -95,3 +95,36 @@ export function strToPubkey(s: string): Uint8Array {
     throw new ValidationError(e instanceof Error ? e.message : String(e));
   }
 }
+
+/** Mirrors Python's `secrets.token_urlsafe(nbytes)`: nbytes of CSPRNG output,
+ * base64url-encoded, padding stripped. Used for server-minted invite tokens
+ * (services/kindreds.py::mint_public_install_invite, services/invites.py via
+ * the router's `secrets.token_urlsafe(32)` call) — only the shape (a random
+ * URL-safe string) is ever observed over HTTP, never the exact bytes, so no
+ * cross-backend byte-identity is required here. */
+export function tokenUrlsafe(nbytes: number): string {
+  const bytes = new Uint8Array(nbytes);
+  crypto.getRandomValues(bytes);
+  let bin = "";
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+/** Decode standard base64, mirroring Python's `base64.b64decode` — a
+ * malformed value raises `binascii.Error` there (a ValueError subclass),
+ * mapped to 400 by FastAPI's bare-ValueError handler; `atob`'s DOMException
+ * is rethrown as ValidationError for the same 400 under the shared onError
+ * handler. Used for `inv_body_b64`/`accept_body_b64` (services/invites.py,
+ * services/memberships.py) — both verify a signature over these exact
+ * decoded bytes with no re-serialization, so plain base64 decode suffices. */
+export function base64Decode(s: string): Uint8Array {
+  let bin: string;
+  try {
+    bin = atob(s);
+  } catch (e) {
+    throw new ValidationError(e instanceof Error ? e.message : String(e));
+  }
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}

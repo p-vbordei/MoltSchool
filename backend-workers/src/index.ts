@@ -1,6 +1,8 @@
 import { Hono, type Context } from "hono";
 import { KindredError, errorStatus } from "./errors.js";
 import { mountUsers } from "./routes/users.js";
+import { mountKindreds } from "./routes/kindreds.js";
+import { mountMemberships } from "./routes/memberships.js";
 
 type RateLimit = any;
 
@@ -32,6 +34,8 @@ app.use("*", async (c, next) => {
 
 app.get("/healthz", (c) => c.json({ status: "ok" }));
 app.route("/v1/users", mountUsers());
+app.route("/v1/kindreds", mountKindreds());
+app.route("/v1", mountMemberships());
 
 // Shared error envelope: `{"error": <ErrorName>, "message": <msg>}`, mirroring
 // backend/src/kindred/api/main.py's KindredError exception handler. A

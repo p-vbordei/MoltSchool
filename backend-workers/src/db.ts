@@ -120,6 +120,32 @@ export function rowToKindred(r: any): KindredRow {
   };
 }
 
+export interface InviteRow {
+  id: string;
+  kindredId: string;
+  issuedBy: string;
+  token: string;
+  expiresAt: string;
+  maxUses: number;
+  uses: number;
+  revoked: boolean;
+  issuerSig: Uint8Array;
+}
+
+export function rowToInvite(r: any): InviteRow {
+  return {
+    id: r.id,
+    kindredId: r.kindred_id,
+    issuedBy: r.issued_by,
+    token: r.token,
+    expiresAt: ts(r.expires_at),
+    maxUses: r.max_uses,
+    uses: r.uses,
+    revoked: r.revoked,
+    issuerSig: bytea(r.issuer_sig),
+  };
+}
+
 export interface ArtifactRow {
   id: string;
   contentId: string;

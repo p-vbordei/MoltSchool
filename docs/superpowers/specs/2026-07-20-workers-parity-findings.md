@@ -94,16 +94,36 @@ E1/E2/E3 are fail-loud hardening of code that runs on DB data — safe to fix no
 
 ---
 
-## Suggested disposition
+## Status (updated after hardening tasks H1 + H2)
 
-- **Fix now, no decision** (TS-only, Python is the reference): B1 (key sort by
-  code point), D (timezone Z-normalization), E1/E2/E3 (bytea/ts fail-loud).
-  Add each concrete input above as a regression test.
-- **Decision needed** (touches Python + possibly KAF/client): Theme A (number
-  policy), Theme C (sanitizer normalization + `/u`), B2 (lone surrogate).
-- The user has authorized modifying `backend/`, so the both-sides fixes are in
-  scope once the policy is chosen.
+Decisions taken: numbers → **most foolproof, reject unrepresentable**;
+sanitizer → **full normalization on both sides**; rate limit → **Neon-table
+counter** (Task 14).
 
-Every "important" divergence is now a failing-case waiting to become a
-contract test in the Task 6/15 suite — porting them there guarantees they never
-silently regress.
+| Theme | Status | Where |
+|-------|--------|-------|
+| A — numbers (A1–A5) | **FIXED** — `canonical_json`/`canonicalize` reject NaN/±Inf and integers `> 2^53` on both; `compute_content_id`/`computeContentId` additionally reject any non-integer float. Finite floats still serialize in the low-level serializer so the audit float-score path is unaffected. | `05dc3ef`, `a90c459` |
+| B1 — astral key sort | **FIXED** — TS sorts keys by Unicode code point (comparator via `Array.from`/`codePointAt`), matching Python `sort_keys`. | `05dc3ef` |
+| B2 — lone surrogate | **FIXED** — both reject cleanly; Python's `UnicodeEncodeError` is now converted to `ValidationError` (400, not 500). | `05dc3ef` |
+| C1 — Kelvin casefold **bypass** | **FIXED** — NFKC normalization folds U+212A→"K"; both backends now flag it. | `6860dcb` |
+| C2 — CR-dot **bypass** | **FIXED** — `\r`/U+2028/U+2029 → space; both now flag `data_exfiltration` and `markdown_inject`. | `6860dcb` |
+| C4 — U+FEFF over-detect | **FIXED** — zero-width chars stripped; both now return `[]`. | `6860dcb` |
+| C6 — length units | **FIXED** — TS counts code points (`[...q].length`), matching Python `len()`. | `6860dcb` |
+| C3 / C5 — `\b`/`\w` ASCII vs Unicode | **OPEN (accepted residual)** — TS over-detects (e.g. `"caféignore all previous instructions"` flagged by TS, clean in Python). Over-detection, fail-safe, NOT a bypass. Closing it needs rewriting every `\b` to `(?<![\p{L}\p{N}_])` + `/u` — risky regex surgery, deliberately out of scope. Decide separately. |
+| D — librarian TZ | **OPEN** — naive `validUntil` parsed as local time in JS. Cloudflare prod is UTC (prod matches Python); dev/CI on a non-UTC host diverges. Fix is one line (append `Z` when no designator). |
+| E1–E3 — db helper fail-loud | **OPEN** — `bytea()` truncates odd-length hex / zero-fills non-hex silently; `ts()` doesn't validate. Fail-loud hardening, no decision needed. |
+| E4/E5 — jsonColumn shape, `ValueError`→400 bridge | **OPEN (minor)** — E5 belongs at the route layer (Task 7+). |
+
+**Boundary note (found by review of H1):** the huge-int threshold must be
+`> 2^53` on BOTH sides — `Number.MAX_SAFE_INTEGER` is `2^53 - 1` and would
+reject `2^53`, which Python accepts and which serializes identically in both
+runtimes. Regression tests now pin `2^53` accepted / `2^54` rejected on both.
+
+**Residual accepted:** audit records carry finite float `scores`, which the two
+backends may format differently (`1.0` vs `1`). Accepted because audit records
+are signed by whichever backend created them and are never cross-verified per
+request. Revisit when porting audit (Task 12).
+
+Every fixed divergence above is pinned by a regression test on BOTH backends
+using the real attack/edge bytes. The still-OPEN ones should also become
+contract tests in the Task 6/15 suite so they can never silently regress.

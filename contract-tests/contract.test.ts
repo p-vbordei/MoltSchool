@@ -31,6 +31,8 @@ import {
   leaveKindred,
   listArtifacts,
   registerAgent,
+  registerAndJoinAgent,
+  registerSecondAgent,
   registerUser,
   reportOutcome,
   rollbackKindred,
@@ -116,9 +118,18 @@ describe.each(BACKENDS)("contract @ %s", (baseUrl) => {
       pubkey: created.keypair.pubkeyStr,
     });
 
+    // task-SEC4: GET .../by-pubkey is reachable by anyone who knows the
+    // pubkey (no auth), so it must NOT echo back email (PII) — unlike
+    // register's own response above, which echoes the email the caller
+    // itself just submitted.
     const fetched = await getUserByPubkey(baseUrl, created.keypair.pubkeyStr);
     expect(fetched.status).toBe(200);
-    expect(fetched.body).toEqual(created.body);
+    expect(fetched.body).toEqual({
+      id: aUuid(),
+      display_name: "Ada Lovelace",
+      pubkey: created.keypair.pubkeyStr,
+    });
+    expect(fetched.body.email).toBeUndefined();
     // Same row, not just the same shape.
     expect(fetched.body.id).toBe(created.body.id);
   });
@@ -499,20 +510,22 @@ describe.each(BACKENDS)("contract @ %s", (baseUrl) => {
     const created = await createKindred(baseUrl, { ownerPubkeyStr: owner.keypair.pubkeyStr, blessThreshold: 1, isPublic: true });
     expect(created.status).toBe(201);
 
-    // Neither upload nor bless requires the signer to be a kindred member —
-    // services/artifacts.py::upload_artifact and services/blessings.py::
-    // add_blessing only check the signature, not membership — so this flow
-    // skips invite/join entirely.
+    // Neither upload nor bless requires the signer to be a kindred member on
+    // a PUBLIC kindred (task-SEC4(a) only gates private ones) — so this flow
+    // skips invite/join entirely. The signer must still be a genuinely
+    // different owning user than the author, though: task-SEC4(b) forbids
+    // same-account self-blessing on ALL kindreds, public included.
     const artifact = buildArtifact({ kindredId: created.body.id, logicalName: `bless-flip-${uniqueSuffix()}` });
     const uploaded = await uploadArtifact(baseUrl, { slug: created.slug, authorKeypair: agent.agentKeypair, artifact });
     expect(uploaded.status).toBe(201);
     expect(uploaded.body.tier).toBe("peer-shared");
     expect(uploaded.body.blessings_count).toBe(0);
 
+    const blesser = await registerSecondAgent(baseUrl);
     const blessed = await blessArtifact(baseUrl, {
       slug: created.slug,
       contentId: artifact.contentId,
-      signerKeypair: agent.agentKeypair,
+      signerKeypair: blesser.agentKeypair,
     });
     expect(blessed.status).toBe(201);
     expect(blessed.body).toEqual({ blessing_id: aUuid() });
@@ -520,6 +533,87 @@ describe.each(BACKENDS)("contract @ %s", (baseUrl) => {
     const listed = await listArtifacts(baseUrl, created.slug);
     expect(listed.status).toBe(200);
     expect(listed.body).toEqual([{ ...uploaded.body, tier: "class-blessed", blessings_count: 1 }]);
+  });
+
+  // --- task-SEC4(a): private kindreds now gate upload/bless on membership;
+  // public kindreds are unchanged (self-serve). ---
+
+  it("POST /v1/kindreds/{slug}/artifacts error case: private kindred, non-member author -> 403 UnauthorizedError, identical both sides", async () => {
+    const owner = await registerUser(baseUrl);
+    expect(owner.status).toBe(201);
+    const created = await createKindred(baseUrl, { ownerPubkeyStr: owner.keypair.pubkeyStr, isPublic: false });
+    expect(created.status).toBe(201);
+    const stranger = await crypto.generateKeypair(); // never registered, never joined
+
+    const artifact = buildArtifact({ kindredId: created.body.id, logicalName: `privwrite-${uniqueSuffix()}` });
+    const uploaded = await uploadArtifact(baseUrl, { slug: created.slug, authorKeypair: stranger, artifact });
+    expect(uploaded.status).toBe(403);
+    expect(uploaded.body).toEqual({
+      error: "UnauthorizedError",
+      message: "agent is not a member of this kindred",
+    });
+  });
+
+  it("POST /v1/kindreds/{slug}/artifacts: private kindred, member author -> 201, identical both sides", async () => {
+    const fx = await runFullFlow(baseUrl); // private kindred (default), fx.agent joined
+    const artifact = buildArtifact({ kindredId: fx.kindredId, logicalName: `privwrite-member-${uniqueSuffix()}` });
+    const uploaded = await uploadArtifact(baseUrl, { slug: fx.slug, authorKeypair: fx.agent, artifact });
+    expect(uploaded.status).toBe(201);
+    expect(uploaded.body.content_id).toBe(artifact.contentId);
+  });
+
+  it("POST /v1/kindreds/{slug}/artifacts/{content_id}/bless error case: private kindred, non-member signer -> 403 UnauthorizedError, identical both sides", async () => {
+    const fx = await runFullFlow(baseUrl); // private kindred (default), fx.agent joined (author)
+    const artifact = buildArtifact({ kindredId: fx.kindredId, logicalName: `privbless-nonmember-${uniqueSuffix()}` });
+    const uploaded = await uploadArtifact(baseUrl, { slug: fx.slug, authorKeypair: fx.agent, artifact });
+    expect(uploaded.status).toBe(201);
+
+    const stranger = await crypto.generateKeypair(); // never registered, never joined
+    const blessed = await blessArtifact(baseUrl, { slug: fx.slug, contentId: artifact.contentId, signerKeypair: stranger });
+    expect(blessed.status).toBe(403);
+    expect(blessed.body).toEqual({
+      error: "UnauthorizedError",
+      message: "agent is not a member of this kindred",
+    });
+  });
+
+  // --- task-SEC4(b): no same-account self-blessing, on ALL kindreds. ---
+
+  it("POST /v1/kindreds/{slug}/artifacts/{content_id}/bless error case: same-account self-bless -> 409 ConflictError, identical both sides", async () => {
+    const fx = await runFullFlow(baseUrl); // private kindred (default), fx.agent joined
+    const artifact = buildArtifact({ kindredId: fx.kindredId, logicalName: `self-bless-${uniqueSuffix()}` });
+    const uploaded = await uploadArtifact(baseUrl, { slug: fx.slug, authorKeypair: fx.agent, artifact });
+    expect(uploaded.status).toBe(201);
+
+    const blessed = await blessArtifact(baseUrl, { slug: fx.slug, contentId: artifact.contentId, signerKeypair: fx.agent });
+    expect(blessed.status).toBe(409);
+    expect(blessed.body).toEqual({
+      error: "ConflictError",
+      message: "cannot bless your own artifact",
+    });
+  });
+
+  it("POST /v1/kindreds/{slug}/artifacts/{content_id}/bless error case: second agent under the SAME owning user -> 409 ConflictError, identical both sides", async () => {
+    // A pubkey-only check would miss this: comparing owning USERS (not raw
+    // pubkeys) catches a second agent under the SAME account too.
+    const fx = await runFullFlow(baseUrl); // private kindred (default), fx.agent joined (author)
+    const artifact = buildArtifact({ kindredId: fx.kindredId, logicalName: `same-owner-2nd-agent-${uniqueSuffix()}` });
+    const uploaded = await uploadArtifact(baseUrl, { slug: fx.slug, authorKeypair: fx.agent, artifact });
+    expect(uploaded.status).toBe(201);
+
+    const secondAgent = await registerAgent(baseUrl, { userId: fx.userId, ownerKeypair: fx.owner });
+    expect(secondAgent.status).toBe(201);
+    const invited = await issueInvite(baseUrl, { slug: fx.slug, kindredId: fx.kindredId, ownerKeypair: fx.owner });
+    expect(invited.status).toBe(201);
+    const joined = await joinKindred(baseUrl, { token: invited.body.token, agentKeypair: secondAgent.agentKeypair });
+    expect(joined.status).toBe(201);
+
+    const blessed = await blessArtifact(baseUrl, { slug: fx.slug, contentId: artifact.contentId, signerKeypair: secondAgent.agentKeypair });
+    expect(blessed.status).toBe(409);
+    expect(blessed.body).toEqual({
+      error: "ConflictError",
+      message: "cannot bless your own artifact",
+    });
   });
 
   it("POST /v1/kindreds/{slug}/artifacts error case: wrong body_sha256 -> same ValidationError both sides", async () => {
@@ -633,11 +727,16 @@ describe.each(BACKENDS)("contract @ %s", (baseUrl) => {
     const uploaded = await uploadArtifact(baseUrl, { slug: fx.slug, authorKeypair: fx.agent, artifact });
     expect(uploaded.status).toBe(201);
 
-    const first = await blessArtifact(baseUrl, { slug: fx.slug, contentId: artifact.contentId, signerKeypair: fx.agent });
+    // task-SEC4(b): same-account self-blessing is forbidden — bless with a
+    // different, joined (private kindred) member instead of fx.agent.
+    const blesser = await registerAndJoinAgent(baseUrl, {
+      slug: fx.slug, kindredId: fx.kindredId, kindredOwnerKeypair: fx.owner,
+    });
+    const first = await blessArtifact(baseUrl, { slug: fx.slug, contentId: artifact.contentId, signerKeypair: blesser.agentKeypair });
     expect(first.status).toBe(201);
     expect(first.body).toEqual({ blessing_id: aUuid() });
 
-    const second = await blessArtifact(baseUrl, { slug: fx.slug, contentId: artifact.contentId, signerKeypair: fx.agent });
+    const second = await blessArtifact(baseUrl, { slug: fx.slug, contentId: artifact.contentId, signerKeypair: blesser.agentKeypair });
     expect(second.status).toBe(409);
     expect(second.body).toEqual({ error: "ConflictError", message: "already blessed by this signer" });
   });
@@ -655,8 +754,10 @@ describe.each(BACKENDS)("contract @ %s", (baseUrl) => {
     expect(owner.status).toBe(201);
     const agent = await registerAgent(baseUrl, { userId: owner.body.id, ownerKeypair: owner.keypair });
     expect(agent.status).toBe(201);
-    // bless_threshold: 1 so a single self-bless flips the artifact to class-blessed
-    // (default include_peer_shared=false would otherwise drop it).
+    // bless_threshold: 1 so a single legitimate bless flips the artifact to
+    // class-blessed (default include_peer_shared=false would otherwise drop
+    // it). task-SEC4(b) forbids self-blessing, so a second, joined member
+    // blesses instead (below), not agent.agentKeypair itself.
     const created = await createKindred(baseUrl, { ownerPubkeyStr: owner.keypair.pubkeyStr, blessThreshold: 1 });
     expect(created.status).toBe(201);
     const invited = await issueInvite(baseUrl, { slug: created.slug, kindredId: created.body.id, ownerKeypair: owner.keypair });
@@ -668,7 +769,10 @@ describe.each(BACKENDS)("contract @ %s", (baseUrl) => {
     const artifact = buildArtifact({ kindredId: created.body.id, logicalName });
     const uploaded = await uploadArtifact(baseUrl, { slug: created.slug, authorKeypair: agent.agentKeypair, artifact });
     expect(uploaded.status).toBe(201);
-    const blessed = await blessArtifact(baseUrl, { slug: created.slug, contentId: artifact.contentId, signerKeypair: agent.agentKeypair });
+    const blesser = await registerAndJoinAgent(baseUrl, {
+      slug: created.slug, kindredId: created.body.id, kindredOwnerKeypair: owner.keypair,
+    });
+    const blessed = await blessArtifact(baseUrl, { slug: created.slug, contentId: artifact.contentId, signerKeypair: blesser.agentKeypair });
     expect(blessed.status).toBe(201);
 
     const asked = await askKindred(baseUrl, { slug: created.slug, agentKeypair: agent.agentKeypair, query: logicalName });
@@ -896,9 +1000,10 @@ describe.each(BACKENDS)("contract @ %s", (baseUrl) => {
     expect(owner.status).toBe(201);
     const agent = await registerAgent(baseUrl, { userId: owner.body.id, ownerKeypair: owner.keypair });
     expect(agent.status).toBe(201);
-    // bless_threshold: 1 so a single self-bless flips the artifact to
+    // bless_threshold: 1 so a single legitimate bless flips the artifact to
     // class-blessed — otherwise the default include_peer_shared=false would
     // drop it from /ask's results and artifact_ids_returned would be empty.
+    // task-SEC4(b) forbids self-blessing, so a second, joined member blesses.
     const created = await createKindred(baseUrl, { ownerPubkeyStr: owner.keypair.pubkeyStr, blessThreshold: 1 });
     expect(created.status).toBe(201);
     const invited = await issueInvite(baseUrl, { slug: created.slug, kindredId: created.body.id, ownerKeypair: owner.keypair });
@@ -910,7 +1015,10 @@ describe.each(BACKENDS)("contract @ %s", (baseUrl) => {
     const artifact = buildArtifact({ kindredId: created.body.id, logicalName });
     const uploaded = await uploadArtifact(baseUrl, { slug: created.slug, authorKeypair: agent.agentKeypair, artifact });
     expect(uploaded.status).toBe(201);
-    const blessed = await blessArtifact(baseUrl, { slug: created.slug, contentId: artifact.contentId, signerKeypair: agent.agentKeypair });
+    const blesser = await registerAndJoinAgent(baseUrl, {
+      slug: created.slug, kindredId: created.body.id, kindredOwnerKeypair: owner.keypair,
+    });
+    const blessed = await blessArtifact(baseUrl, { slug: created.slug, contentId: artifact.contentId, signerKeypair: blesser.agentKeypair });
     expect(blessed.status).toBe(201);
 
     const asked = await askKindred(baseUrl, { slug: created.slug, agentKeypair: agent.agentKeypair, query: logicalName });
@@ -972,7 +1080,11 @@ describe.each(BACKENDS)("contract @ %s", (baseUrl) => {
     const artifact = buildArtifact({ kindredId: created.body.id, logicalName });
     const uploaded = await uploadArtifact(baseUrl, { slug: created.slug, authorKeypair: agent.agentKeypair, artifact });
     expect(uploaded.status).toBe(201);
-    const blessed = await blessArtifact(baseUrl, { slug: created.slug, contentId: artifact.contentId, signerKeypair: agent.agentKeypair });
+    // task-SEC4(b): self-blessing is forbidden — a second, joined member blesses.
+    const blesser = await registerAndJoinAgent(baseUrl, {
+      slug: created.slug, kindredId: created.body.id, kindredOwnerKeypair: owner.keypair,
+    });
+    const blessed = await blessArtifact(baseUrl, { slug: created.slug, contentId: artifact.contentId, signerKeypair: blesser.agentKeypair });
     expect(blessed.status).toBe(201);
 
     const asked = await askKindred(baseUrl, { slug: created.slug, agentKeypair: agent.agentKeypair, query: logicalName });
@@ -1075,7 +1187,13 @@ describe.each(BACKENDS)("contract @ %s", (baseUrl) => {
     const artifact = buildArtifact({ kindredId: created.body.id, logicalName });
     const uploaded = await uploadArtifact(baseUrl, { slug: created.slug, authorKeypair: agent.agentKeypair, artifact });
     expect(uploaded.status).toBe(201);
-    const blessed = await blessArtifact(baseUrl, { slug: created.slug, contentId: artifact.contentId, signerKeypair: agent.agentKeypair });
+    // task-SEC4(b): self-blessing is forbidden — a second, joined member
+    // blesses. It never asks/reports an outcome itself, so it doesn't add a
+    // sample to ttfur/trust_propagation below beyond the blessing itself.
+    const blesser = await registerAndJoinAgent(baseUrl, {
+      slug: created.slug, kindredId: created.body.id, kindredOwnerKeypair: owner.keypair,
+    });
+    const blessed = await blessArtifact(baseUrl, { slug: created.slug, contentId: artifact.contentId, signerKeypair: blesser.agentKeypair });
     expect(blessed.status).toBe(201);
 
     const asked1 = await askKindred(baseUrl, { slug: created.slug, agentKeypair: agent.agentKeypair, query: logicalName });
@@ -1145,29 +1263,34 @@ describe.each(BACKENDS)("contract @ %s", (baseUrl) => {
     const invited = await issueInvite(baseUrl, { slug: created.slug, kindredId: created.body.id, ownerKeypair: owner.keypair });
     expect(invited.status).toBe(201);
     const joined = await joinKindred(baseUrl, { token: invited.body.token, agentKeypair: agent.agentKeypair });
-    // Event seq chain for a fresh kindred taking exactly this path
-    // (create -> issue_invite [emits nothing] -> join): 1=kindred_created
-    // (services/kindreds.py::create_kindred — emitted on EVERY create, not
-    // just the public-install path), 2=member_joined.
+    // Event seq chain for a fresh kindred taking exactly this path (create ->
+    // issue_invite [emits nothing] -> join -> second agent's invite+join
+    // [task-SEC4(b): needed as a legitimate blesser, since self-blessing is
+    // forbidden] -> upload -> bless): 1=kindred_created (services/kindreds.py
+    // ::create_kindred — emitted on EVERY create, not just the public-install
+    // path), 2=member_joined (agent), 3=member_joined (blesser).
     expect(joined.status).toBe(201);
+    const blesser = await registerAndJoinAgent(baseUrl, {
+      slug: created.slug, kindredId: created.body.id, kindredOwnerKeypair: owner.keypair,
+    }); // member_joined -> event seq 3
 
     const artifact = buildArtifact({ kindredId: created.body.id, logicalName: `rollback-${uniqueSuffix()}` });
     const uploaded = await uploadArtifact(baseUrl, { slug: created.slug, authorKeypair: agent.agentKeypair, artifact });
-    expect(uploaded.status).toBe(201); // artifact_uploaded -> event seq 3
-    const blessed = await blessArtifact(baseUrl, { slug: created.slug, contentId: artifact.contentId, signerKeypair: agent.agentKeypair });
-    expect(blessed.status).toBe(201); // artifact_blessed -> event seq 4
+    expect(uploaded.status).toBe(201); // artifact_uploaded -> event seq 4
+    const blessed = await blessArtifact(baseUrl, { slug: created.slug, contentId: artifact.contentId, signerKeypair: blesser.agentKeypair });
+    expect(blessed.status).toBe(201); // artifact_blessed -> event seq 5
 
     // task-SEC3: private kindred (default); agent.agentKeypair is still a
-    // member at both these points (the seq-1 rollback that undoes the join
-    // itself doesn't happen until further down).
+    // member at both these points (the seq-1 rollback that undoes the joins
+    // themselves doesn't happen until further down).
     const beforeRollback = await listArtifacts(baseUrl, created.slug, { agentKeypair: agent.agentKeypair });
     expect(beforeRollback.body).toEqual([{ ...uploaded.body, tier: "class-blessed", blessings_count: 1 }]);
 
-    // Roll back to seq 2: undoes the blessing + the upload; kindred_created
-    // (1) and member_joined (2) survive.
-    const rolledBackToUpload = await rollbackKindred(baseUrl, { slug: created.slug, ownerPubkeyStr: owner.keypair.pubkeyStr, upToSeq: 2 });
+    // Roll back to seq 3: undoes the blessing + the upload; kindred_created
+    // (1) and both member_joined events (2, 3) survive.
+    const rolledBackToUpload = await rollbackKindred(baseUrl, { slug: created.slug, ownerPubkeyStr: owner.keypair.pubkeyStr, upToSeq: 3 });
     expect(rolledBackToUpload.status).toBe(200);
-    expect(rolledBackToUpload.body).toEqual({ rolled_back_to: 2 });
+    expect(rolledBackToUpload.body).toEqual({ rolled_back_to: 3 });
 
     const afterUploadRollback = await listArtifacts(baseUrl, created.slug, { agentKeypair: agent.agentKeypair });
     expect(afterUploadRollback.status).toBe(200);
@@ -1177,7 +1300,7 @@ describe.each(BACKENDS)("contract @ %s", (baseUrl) => {
     const stillMember = await askKindred(baseUrl, { slug: created.slug, agentKeypair: agent.agentKeypair, query: "anything" });
     expect(stillMember.status).toBe(200);
 
-    // Roll back to seq 1: also undoes the membership join (seq 2).
+    // Roll back to seq 1: also undoes both membership joins (seq 2, 3).
     const rolledBackToJoin = await rollbackKindred(baseUrl, { slug: created.slug, ownerPubkeyStr: owner.keypair.pubkeyStr, upToSeq: 1 });
     expect(rolledBackToJoin.status).toBe(200);
     expect(rolledBackToJoin.body).toEqual({ rolled_back_to: 1 });
@@ -1265,7 +1388,11 @@ describe.skipIf(!WORKERS_BASE_URL)("rate limiting (Task 14) — Workers-only", (
     expect(owner.status).toBe(201);
     const agent = await registerAgent(baseUrl, { userId: owner.body.id, ownerKeypair: owner.keypair });
     expect(agent.status).toBe(201);
-    const created = await createKindred(baseUrl, { ownerPubkeyStr: owner.keypair.pubkeyStr });
+    // isPublic: true — this test is purely about the rate-limit middleware's
+    // request COUNT, unrelated to task-SEC4(a)'s private-kindred membership
+    // gate; the agent here never joins, so a private kindred would 403 every
+    // upload attempt for a reason this test isn't about.
+    const created = await createKindred(baseUrl, { ownerPubkeyStr: owner.keypair.pubkeyStr, isPublic: true });
     expect(created.status).toBe(201);
 
     const artifact = buildArtifact({ kindredId: created.body.id, logicalName: `rl-contribute-${uniqueSuffix()}` });
@@ -1439,6 +1566,10 @@ describe.skipIf(!CAN_RUN_INTEROP)("cross-backend interop over the shared Neon DB
     // listArtifacts calls below for no reason relevant to what's covered here.
     const created = await createKindred(fastapi, { ownerPubkeyStr: owner.keypair.pubkeyStr, blessThreshold: 1, isPublic: true });
     expect(created.status).toBe(201);
+    // task-SEC4(b): self-blessing is forbidden on all kindreds — a second,
+    // different owning user blesses both artifacts below. Registered via
+    // `fastapi`, but it's the same shared Neon DB either backend reads/writes.
+    const blesser = await registerSecondAgent(fastapi);
 
     // Artifact 1: published + blessed via FastAPI; tier flip observed via Workers.
     const artifact1 = buildArtifact({ kindredId: created.body.id, logicalName: `interop-bless-fastapi-${uniqueSuffix()}` });
@@ -1449,7 +1580,7 @@ describe.skipIf(!CAN_RUN_INTEROP)("cross-backend interop over the shared Neon DB
     const blessed1 = await blessArtifact(fastapi, {
       slug: created.slug,
       contentId: artifact1.contentId,
-      signerKeypair: agent.agentKeypair,
+      signerKeypair: blesser.agentKeypair,
     });
     expect(blessed1.status).toBe(201);
 
@@ -1467,7 +1598,7 @@ describe.skipIf(!CAN_RUN_INTEROP)("cross-backend interop over the shared Neon DB
     const blessed2 = await blessArtifact(workers, {
       slug: created.slug,
       contentId: artifact2.contentId,
-      signerKeypair: agent.agentKeypair,
+      signerKeypair: blesser.agentKeypair,
     });
     expect(blessed2.status).toBe(201);
 

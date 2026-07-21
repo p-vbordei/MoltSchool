@@ -6,6 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from kindred.crypto.keys import verify
 from kindred.errors import ConflictError, SignatureError
 from kindred.models.artifact import Artifact, Blessing
+from kindred.services.agents import get_agent_by_pubkey
 from kindred.services.audit import append_event
 
 
@@ -15,6 +16,18 @@ async def add_blessing(
 ) -> Blessing:
     if not verify(signer_pubkey, artifact.content_id.encode(), sig):
         raise SignatureError("invalid blessing signature over content_id")
+
+    # task-SEC4(b): no same-account self-blessing, on ALL kindreds (public and
+    # private). Compare the OWNING USER of the artifact's author agent against
+    # the signer's — not raw pubkeys — so a second agent under the same
+    # account can't route around this either. If the author was never
+    # registered as an agent, get_agent_by_pubkey's own NotFoundError
+    # propagates as-is (404) rather than silently allowing the bless.
+    author_agent = await get_agent_by_pubkey(session, artifact.author_pubkey)
+    signer_agent = await get_agent_by_pubkey(session, signer_pubkey)
+    if author_agent.owner_id == signer_agent.owner_id:
+        raise ConflictError("cannot bless your own artifact")
+
     exists = (await session.execute(
         select(Blessing).where(
             Blessing.artifact_id == artifact.id,

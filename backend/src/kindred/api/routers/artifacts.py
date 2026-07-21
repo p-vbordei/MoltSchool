@@ -26,13 +26,27 @@ async def upload(
 ):
     k = await get_kindred_by_slug(session, slug)
     body = base64.b64decode(req.body_b64)
+    author_pubkey = str_to_pubkey(req.author_pubkey)
+    if not k.is_public:
+        # task-SEC4(a): private kindreds require the uploading agent to
+        # already be a member — same require_agent_authorized composition as
+        # GET .../artifacts (task-SEC3). Closes the "non-member uploads then
+        # self-blesses to threshold" exploit for private kindreds.
+        # action="contribute" is the scope action `kin join`'s attestation
+        # actually grants (cli/src/kindred_client/commands/join.py: scope =
+        # {"actions": ["read", "contribute"]}) — "read" would authorize this
+        # WRITE with the wrong grant. Public kindreds: unchanged, self-serve.
+        await require_agent_authorized(
+            session, agent_pubkey=author_pubkey, kindred_id=k.id,
+            kindred_slug=slug, action="contribute",
+        )
     art = await upload_artifact(
         session,
         store=store,
         kindred_id=k.id,
         metadata=req.metadata,
         body=body,
-        author_pubkey=str_to_pubkey(req.author_pubkey),
+        author_pubkey=author_pubkey,
         author_sig=bytes.fromhex(req.author_sig),
         embedding_provider=provider,
     )

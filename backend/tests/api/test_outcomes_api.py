@@ -1,6 +1,7 @@
 """Full ask → outcome → list round-trip."""
 from kindred.crypto.keys import generate_keypair, pubkey_to_str, sign
 from tests.api.helpers import (
+    register_and_join_second_agent,
     setup_user_agent_kindred,
     upload_artifact_via_api,
 )
@@ -11,10 +12,13 @@ async def test_outcome_reports_success_flow(api_client):
         api_client, slug="outflow", bless_threshold=1, join_agent=True,
     )
     cid = await upload_artifact_via_api(api_client, fx, logical_name="pg-bloat")
+    # task-SEC4(b): same-account self-blessing is forbidden — a different
+    # user's (joined, private kindred) agent blesses instead.
+    blesser = await register_and_join_second_agent(api_client, fx)
     r = await api_client.post(
         f"/v1/kindreds/{fx.slug}/artifacts/{cid}/bless",
-        json={"signer_pubkey": pubkey_to_str(fx.ag_pk),
-              "sig": sign(fx.ag_sk, cid.encode()).hex()},
+        json={"signer_pubkey": pubkey_to_str(blesser.ag_pk),
+              "sig": sign(blesser.ag_sk, cid.encode()).hex()},
     )
     assert r.status_code == 201, r.text
 
@@ -53,10 +57,11 @@ async def test_outcome_invalid_result_400(api_client):
         api_client, slug="outbad", bless_threshold=1, join_agent=True,
     )
     cid = await upload_artifact_via_api(api_client, fx)
+    blesser = await register_and_join_second_agent(api_client, fx)
     r = await api_client.post(
         f"/v1/kindreds/{fx.slug}/artifacts/{cid}/bless",
-        json={"signer_pubkey": pubkey_to_str(fx.ag_pk),
-              "sig": sign(fx.ag_sk, cid.encode()).hex()},
+        json={"signer_pubkey": pubkey_to_str(blesser.ag_pk),
+              "sig": sign(blesser.ag_sk, cid.encode()).hex()},
     )
     assert r.status_code == 201
     r = await api_client.post(
@@ -78,10 +83,11 @@ async def test_outcome_with_chosen_content_id_ok(api_client):
         api_client, slug="outchose", bless_threshold=1, join_agent=True,
     )
     cid = await upload_artifact_via_api(api_client, fx, logical_name="pg-bloat")
+    blesser = await register_and_join_second_agent(api_client, fx)
     r = await api_client.post(
         f"/v1/kindreds/{fx.slug}/artifacts/{cid}/bless",
-        json={"signer_pubkey": pubkey_to_str(fx.ag_pk),
-              "sig": sign(fx.ag_sk, cid.encode()).hex()},
+        json={"signer_pubkey": pubkey_to_str(blesser.ag_pk),
+              "sig": sign(blesser.ag_sk, cid.encode()).hex()},
     )
     assert r.status_code == 201, r.text
 
@@ -107,10 +113,11 @@ async def test_outcome_chosen_content_id_not_in_set_400(api_client):
         api_client, slug="outchosebad", bless_threshold=1, join_agent=True,
     )
     cid = await upload_artifact_via_api(api_client, fx, logical_name="pg-bloat")
+    blesser = await register_and_join_second_agent(api_client, fx)
     r = await api_client.post(
         f"/v1/kindreds/{fx.slug}/artifacts/{cid}/bless",
-        json={"signer_pubkey": pubkey_to_str(fx.ag_pk),
-              "sig": sign(fx.ag_sk, cid.encode()).hex()},
+        json={"signer_pubkey": pubkey_to_str(blesser.ag_pk),
+              "sig": sign(blesser.ag_sk, cid.encode()).hex()},
     )
     assert r.status_code == 201, r.text
 

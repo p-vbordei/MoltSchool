@@ -9,6 +9,7 @@ from kindred.crypto.keys import generate_keypair, pubkey_to_str, sign
 from kindred.embeddings.provider import FakeEmbeddingProvider
 from kindred.models.audit import AuditLog
 from tests.api.helpers import (
+    register_and_join_second_agent,
     setup_user_agent_kindred,
     upload_artifact_via_api,
 )
@@ -19,11 +20,14 @@ async def test_ask_returns_audit_and_artifacts(api_client):
         api_client, slug="askk", bless_threshold=1, join_agent=True,
     )
     cid = await upload_artifact_via_api(api_client, fx, logical_name="postgres-bloat")
-    # bless so it passes the default class-blessed filter
+    # bless so it passes the default class-blessed filter. task-SEC4(b):
+    # same-account self-blessing is forbidden — use a different user's
+    # (joined, private kindred) agent.
+    blesser = await register_and_join_second_agent(api_client, fx)
     r = await api_client.post(
         f"/v1/kindreds/{fx.slug}/artifacts/{cid}/bless",
-        json={"signer_pubkey": pubkey_to_str(fx.ag_pk),
-              "sig": sign(fx.ag_sk, cid.encode()).hex()},
+        json={"signer_pubkey": pubkey_to_str(blesser.ag_pk),
+              "sig": sign(blesser.ag_sk, cid.encode()).hex()},
     )
     assert r.status_code == 201, r.text
 
@@ -97,10 +101,11 @@ async def test_ask_audit_payload_includes_retrieval_metadata(api_client, api_tes
     )
     cid = await upload_artifact_via_api(api_client, fx, logical_name="commit-style")
     # bless so it passes the class-blessed filter
+    blesser = await register_and_join_second_agent(api_client, fx)
     r = await api_client.post(
         f"/v1/kindreds/{fx.slug}/artifacts/{cid}/bless",
-        json={"signer_pubkey": pubkey_to_str(fx.ag_pk),
-              "sig": sign(fx.ag_sk, cid.encode()).hex()},
+        json={"signer_pubkey": pubkey_to_str(blesser.ag_pk),
+              "sig": sign(blesser.ag_sk, cid.encode()).hex()},
     )
     assert r.status_code == 201, r.text
 
@@ -140,10 +145,11 @@ async def test_ask_cosine_path_end_to_end(api_client, api_test_deps):
         api_client, slug="askk6", bless_threshold=1, join_agent=True,
     )
     cid = await upload_artifact_via_api(api_client, fx, logical_name="postgres-bloat")
+    blesser = await register_and_join_second_agent(api_client, fx)
     r = await api_client.post(
         f"/v1/kindreds/{fx.slug}/artifacts/{cid}/bless",
-        json={"signer_pubkey": pubkey_to_str(fx.ag_pk),
-              "sig": sign(fx.ag_sk, cid.encode()).hex()},
+        json={"signer_pubkey": pubkey_to_str(blesser.ag_pk),
+              "sig": sign(blesser.ag_sk, cid.encode()).hex()},
     )
     assert r.status_code == 201, r.text
 

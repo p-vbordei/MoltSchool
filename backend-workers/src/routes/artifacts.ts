@@ -163,6 +163,19 @@ export function mountArtifacts() {
 
     const body = base64Decode(req.body_b64);
     const authorPubkey = strToPubkey(req.author_pubkey);
+    if (!k.isPublic) {
+      // task-SEC4(a): mirrors FastAPI's require_agent_authorized gate — see
+      // routers/artifacts.py::upload for the full rationale. action=
+      // "contribute" is the scope action `kin join`'s attestation actually
+      // grants; "read" would authorize this WRITE with the wrong grant.
+      // Public kindreds: unchanged, self-serve.
+      await requireAgentAuthorized(sql, {
+        agentPubkey: authorPubkey,
+        kindredId: k.id,
+        kindredSlug: slug,
+        action: "contribute",
+      });
+    }
     const authorSig = hexToBytesOrThrow(req.author_sig);
     const metadata = req.metadata as Record<string, unknown>;
 
@@ -272,26 +285,58 @@ export function mountArtifacts() {
   // "sha256:<hex>" survive Hono's router, mirroring FastAPI's
   // `{content_id:path}`.
   router.post("/:slug/artifacts/:contentId{.+}/bless", async (c) => {
+    const slug = c.req.param("slug");
     const contentId = c.req.param("contentId");
     const req = await c.req.json();
     const sql = getSql(c.env);
+
+    const kRows = await sql`select * from kindreds where slug = ${slug} limit 1`;
+    if (kRows.length === 0) throw new NotFoundError(`kindred not found: ${slug}`);
+    const k = rowToKindred(kRows[0]);
 
     const artRows = await sql`select * from artifacts where content_id = ${contentId} limit 1`;
     if (artRows.length === 0) throw new NotFoundError(`artifact ${contentId}`);
     const art = rowToArtifact(artRows[0]);
 
     const signerPubkey = strToPubkey(req.signer_pubkey);
-    const agentRows = await sql`select id from agents where pubkey = ${byteaHex(signerPubkey)} limit 1`;
+    if (!k.isPublic) {
+      // task-SEC4(a): mirrors upload's gate — signer must already be a
+      // member of a private kindred. action="contribute" (see
+      // routes/artifacts.ts's upload handler for the scope rationale).
+      await requireAgentAuthorized(sql, {
+        agentPubkey: signerPubkey,
+        kindredId: k.id,
+        kindredSlug: slug,
+        action: "contribute",
+      });
+    }
+    const agentRows = await sql`select id, owner_id from agents where pubkey = ${byteaHex(signerPubkey)} limit 1`;
     if (agentRows.length === 0) throw new NotFoundError("agent not found by pubkey");
     const agentId = agentRows[0].id;
     const sig = hexToBytesOrThrow(req.sig);
 
     // add_blessing, in order: verify signature over the content_id STRING's
-    // UTF-8 bytes, then check the (artifact_id, signer_pubkey) unique pair,
-    // then insert.
+    // UTF-8 bytes, then task-SEC4(b)'s same-account self-bless check, then
+    // the (artifact_id, signer_pubkey) unique pair, then insert.
     if (!(await verify(signerPubkey, new TextEncoder().encode(art.contentId), sig))) {
       throw new SignatureError("invalid blessing signature over content_id");
     }
+
+    // task-SEC4(b): no same-account self-blessing, on ALL kindreds (public
+    // and private). Compare the OWNING USER of the artifact's author agent
+    // against the signer's — not raw pubkeys — so a second agent under the
+    // same account can't route around this either. If the author was never
+    // registered as an agent, the same "agent not found by pubkey" 404 the
+    // signer-lookup above uses propagates here too, rather than silently
+    // allowing the bless. Mirrors services/blessings.py::add_blessing.
+    const authorAgentRows = await sql`
+      select owner_id from agents where pubkey = ${byteaHex(art.authorPubkey)} limit 1
+    `;
+    if (authorAgentRows.length === 0) throw new NotFoundError("agent not found by pubkey");
+    if (authorAgentRows[0].owner_id === agentRows[0].owner_id) {
+      throw new ConflictError("cannot bless your own artifact");
+    }
+
     const existing = await sql`
       select id from blessings where artifact_id = ${art.id} and signer_pubkey = ${byteaHex(signerPubkey)} limit 1
     `;

@@ -82,6 +82,39 @@ export async function getUserByPubkey(baseUrl: string, pubkeyStr: string): Promi
   return call(baseUrl, "GET", `/v1/users/by-pubkey/${encodeURIComponent(pubkeyStr)}`);
 }
 
+/** Registers a second user + agent — a DIFFERENT owning user than any
+ * existing fixture — with no kindred/membership involvement. task-SEC4(b)
+ * forbids same-account self-blessing, so any test that needs a legitimate
+ * bless (or a genuinely non-member signer/author) needs an agent under a
+ * different account. */
+export async function registerSecondAgent(
+  baseUrl: string,
+  opts?: { email?: string },
+): Promise<{ agentKeypair: Keypair; userId: string }> {
+  const user = await registerUser(baseUrl, { email: opts?.email });
+  assertOk("register second user", user, 201);
+  const agent = await registerAgent(baseUrl, { userId: user.body.id, ownerKeypair: user.keypair });
+  assertOk("register second agent", agent, 201);
+  return { agentKeypair: agent.agentKeypair, userId: user.body.id };
+}
+
+/** registerSecondAgent, then joins it to an ALREADY-CREATED kindred via an
+ * invite issued by that kindred's owner. Needed wherever the kindred is
+ * PRIVATE — task-SEC4(a) now gates upload/bless on membership there. */
+export async function registerAndJoinAgent(
+  baseUrl: string,
+  opts: { slug: string; kindredId: string; kindredOwnerKeypair: Keypair; email?: string },
+): Promise<{ agentKeypair: Keypair; userId: string }> {
+  const second = await registerSecondAgent(baseUrl, { email: opts.email });
+  const invited = await issueInvite(baseUrl, {
+    slug: opts.slug, kindredId: opts.kindredId, ownerKeypair: opts.kindredOwnerKeypair,
+  });
+  assertOk("issue invite for second agent", invited, 201);
+  const joined = await joinKindred(baseUrl, { token: invited.body.token, agentKeypair: second.agentKeypair });
+  assertOk("join second agent", joined, 201);
+  return second;
+}
+
 // --- Agents (owner attests an agent's pubkey) ---------------------------
 
 export async function registerAgent(

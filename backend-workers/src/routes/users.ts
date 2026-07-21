@@ -92,7 +92,11 @@ export function mountUsers() {
     const rows = await sql`select * from users where pubkey = ${byteaHex(pubkey)} limit 1`;
     if (rows.length === 0) throw new NotFoundError("user not found by pubkey");
     const u = rowToUser(rows[0]);
-    return c.json({ id: u.id, email: u.email, display_name: u.displayName, pubkey: pubkeyToStr(u.pubkey) });
+    // task-SEC4: a pubkey is public, so this lookup has no auth gate — must
+    // not leak email (PII) to whoever asks. Mirrors routers/users.py's
+    // UserPubkeyOut; POST /v1/users (register) keeps email since that caller
+    // is echoing back the email THEY submitted, not looking someone else's up.
+    return c.json({ id: u.id, display_name: u.displayName, pubkey: pubkeyToStr(u.pubkey) });
   });
 
   router.post("/:user_id/agents", async (c) => {

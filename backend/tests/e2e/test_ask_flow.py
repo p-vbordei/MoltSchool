@@ -70,7 +70,9 @@ async def test_ask_flow_end_to_end(e2e_client):
         e2e_client, "alice@x",
     )
 
-    # 2. Alice creates kindred with bless_threshold=1 (self-bless flips tier)
+    # 2. Alice creates kindred with bless_threshold=1 (a single legitimate
+    # bless flips tier — task-SEC4(b) forbids Alice self-blessing, so Bob
+    # blesses instead, in step 5 below)
     r = await e2e_client.post(
         "/v1/kindreds",
         json={"slug": "crew", "display_name": "Crew", "bless_threshold": 1},
@@ -119,12 +121,43 @@ async def test_ask_flow_end_to_end(e2e_client):
         "nginx-config", "nginx-config gzip pipeline for static assets",
     )
 
-    # 5. Bless postgres-bloat (threshold=1 → class-blessed)
+    # 5. Bob registers + joins, then blesses postgres-bloat (threshold=1 →
+    # class-blessed). task-SEC4(b): same-account self-blessing is forbidden,
+    # so this needs a genuinely different user's agent, not Alice's; that
+    # agent must also be a member since "crew" is private (task-SEC4(a)).
+    bob_sk, bob_pk, bob_ag_sk, bob_ag_pk, _ = await _register_user_agent(
+        e2e_client, "bob@x",
+    )
+    bob_inv_body = canonical_json({"kindred_id": kid, "seat": "bob"})
+    r = await e2e_client.post(
+        "/v1/kindreds/crew/invites",
+        json={
+            "expires_in_days": 7, "max_uses": 1,
+            "issuer_sig": sign(alice_sk, bob_inv_body).hex(),
+            "inv_body_b64": base64.b64encode(bob_inv_body).decode(),
+        },
+        headers={"x-owner-pubkey": pubkey_to_str(alice_pk)},
+    )
+    assert r.status_code == 201, r.text
+    bob_token = r.json()["token"]
+    bob_accept_body = canonical_json(
+        {"token": bob_token, "agent_pubkey": pubkey_to_str(bob_ag_pk)}
+    )
+    r = await e2e_client.post(
+        "/v1/join",
+        json={
+            "token": bob_token, "agent_pubkey": pubkey_to_str(bob_ag_pk),
+            "accept_sig": sign(bob_ag_sk, bob_accept_body).hex(),
+            "accept_body_b64": base64.b64encode(bob_accept_body).decode(),
+        },
+    )
+    assert r.status_code == 201, r.text
+
     r = await e2e_client.post(
         f"/v1/kindreds/crew/artifacts/{cid_pg}/bless",
         json={
-            "signer_pubkey": pubkey_to_str(alice_ag_pk),
-            "sig": sign(alice_ag_sk, cid_pg.encode()).hex(),
+            "signer_pubkey": pubkey_to_str(bob_ag_pk),
+            "sig": sign(bob_ag_sk, cid_pg.encode()).hex(),
         },
     )
     assert r.status_code == 201, r.text

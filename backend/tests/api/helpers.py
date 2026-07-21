@@ -114,6 +114,94 @@ async def join_agent_to_kindred(api_client, fx: ApiFixture) -> None:
     assert r.status_code == 201, r.text
 
 
+async def register_bare_agent(
+    api_client, email: str, display_name: str = "bare-bot",
+) -> tuple[bytes, bytes, str, bytes, bytes]:
+    """Register a user + agent with no kindred/membership involvement at all.
+    Returns (owner_sk, owner_pk, user_id, ag_sk, ag_pk)."""
+    owner_sk, owner_pk = generate_keypair()
+    r = await api_client.post(
+        "/v1/users",
+        json={"email": email, "display_name": email, "pubkey": pubkey_to_str(owner_pk)},
+    )
+    assert r.status_code == 201, r.text
+    user_id = r.json()["id"]
+
+    ag_sk, ag_pk = generate_keypair()
+    expires = (datetime.now(UTC) + timedelta(days=30)).isoformat()
+    scope = {"kindreds": ["*"], "actions": ["contribute", "read"]}
+    att_payload = canonical_json(
+        {"agent_pubkey": pubkey_to_str(ag_pk), "scope": scope, "expires_at": expires}
+    )
+    att_sig = sign(owner_sk, att_payload).hex()
+    r = await api_client.post(
+        f"/v1/users/{user_id}/agents",
+        json={
+            "agent_pubkey": pubkey_to_str(ag_pk),
+            "display_name": display_name,
+            "scope": scope,
+            "expires_at": expires,
+            "sig": att_sig,
+        },
+    )
+    assert r.status_code == 201, r.text
+    return owner_sk, owner_pk, user_id, ag_sk, ag_pk
+
+
+async def register_and_join_second_agent(api_client, fx: ApiFixture,
+                                          email: str = "b@x") -> ApiFixture:
+    """Register a second user + agent — a DIFFERENT owning user than fx's —
+    and join it to fx's kindred via an invite issued by fx's real owner.
+
+    task-SEC4(b) forbids same-account self-blessing, so any test that just
+    needs a LEGITIMATE bless (not testing the self-bless rule itself) needs a
+    signer under a different account. Returns an ApiFixture standing in for
+    the second agent (kindred_id/slug shared with fx; its own owner_sk/pk/
+    user_id/ag_sk/ag_pk are the new agent's).
+    """
+    _, _, user_id, ag_sk, ag_pk = await register_bare_agent(api_client, email, "bot2")
+    second = ApiFixture(
+        owner_sk=fx.owner_sk, owner_pk=fx.owner_pk, user_id=user_id,
+        ag_sk=ag_sk, ag_pk=ag_pk, kindred_id=fx.kindred_id, slug=fx.slug,
+    )
+    await join_agent_to_kindred(api_client, second)
+    return second
+
+
+async def register_second_agent_same_owner_and_join(api_client, fx: ApiFixture) -> ApiFixture:
+    """Second agent under fx's SAME owning user, joined to fx's kindred.
+
+    Isolates the "one user, two agents" self-bless case (task-SEC4(b) — a
+    pubkey-only check would miss this) from the membership gate
+    (task-SEC4(a)): this agent IS a member, so a rejection here can only come
+    from the owner_id comparison, not from require_agent_authorized.
+    """
+    ag_sk, ag_pk = generate_keypair()
+    expires = (datetime.now(UTC) + timedelta(days=30)).isoformat()
+    scope = {"kindreds": ["*"], "actions": ["contribute", "read"]}
+    att_payload = canonical_json(
+        {"agent_pubkey": pubkey_to_str(ag_pk), "scope": scope, "expires_at": expires}
+    )
+    att_sig = sign(fx.owner_sk, att_payload).hex()
+    r = await api_client.post(
+        f"/v1/users/{fx.user_id}/agents",
+        json={
+            "agent_pubkey": pubkey_to_str(ag_pk),
+            "display_name": "same-owner-2nd",
+            "scope": scope,
+            "expires_at": expires,
+            "sig": att_sig,
+        },
+    )
+    assert r.status_code == 201, r.text
+    second = ApiFixture(
+        owner_sk=fx.owner_sk, owner_pk=fx.owner_pk, user_id=fx.user_id,
+        ag_sk=ag_sk, ag_pk=ag_pk, kindred_id=fx.kindred_id, slug=fx.slug,
+    )
+    await join_agent_to_kindred(api_client, second)
+    return second
+
+
 async def upload_artifact_via_api(api_client, fx: ApiFixture,
                                   logical_name: str = "r1") -> str:
     body = b"# R\n1. step " + logical_name.encode()

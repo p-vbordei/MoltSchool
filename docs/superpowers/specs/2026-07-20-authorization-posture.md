@@ -35,21 +35,36 @@ identically on every row unless noted; the `contract-tests/` suite enforces it.
 | `POST /v1/ask/outcome` | mutating | agent must own the referenced audit |
 | `POST .../rollback` | mutating | owner-of-kindred |
 
-## Open items — product decisions, NOT regressions (pre-existing, identical on both backends)
+## Resolved after the review (commit b93dfba)
 
-**Open #1 (Important): `GET /v1/users/by-pubkey/{pubkey}` returns `email` with no auth.**
-A pubkey is public, so anyone can resolve any registered user's email + display
-name. Same family as the fixes above (private data, no gate). Options: require a
-proof-of-possession signature, or drop `email` from the response. Needs a caller
-trace (CLI/web) before changing the response shape.
+**#1 — FIXED: `GET /v1/users/by-pubkey/{pubkey}` no longer returns `email`.**
+A dedicated `UserPubkeyOut` (`{id, display_name, pubkey}`) is returned to
+anyone; `POST /v1/users` (register) keeps `email` in its own response because
+that caller is echoing back the email it just submitted, not looking someone
+else's up. Mirrored on both backends. No production caller read `email` off the
+lookup response.
 
-**Open #2 (Important): private kindreds are now read-locked but upload/bless stay
-open to any keypair.** A non-member with two fresh keys can upload an artifact
-into a private kindred and self-bless it to the default threshold (2) so it
-surfaces as `class-blessed` to real members via `/ask`. Documented in-code as
-"v0 has no self-blessing restriction." The read is now private; the write
-surface is not. Fix (or explicit decision): gate `POST .../artifacts` and
-`.../bless` on membership for private kindreds.
+**#2 — FIXED: private-kindred write surface + self-blessing.**
+- Membership now required to `POST .../artifacts` and `.../bless` when the
+  kindred is private (`require_agent_authorized`, `action="contribute"` — the
+  scope `kin join` actually grants). Public kindreds stay self-serve.
+- No same-account self-blessing on ANY kindred: the blessing signer's owning
+  user must differ from the artifact author's owning user (a pubkey-only check
+  would miss the one-user-two-agents case; this compares `owner_id`). Rejected
+  with `ConflictError "cannot bless your own artifact"`.
+
+The named exploit (non-member uploads + self-blesses to `class-blessed`) is
+closed: a non-member can't write to a private kindred, and nobody can bless
+their own upload.
+
+## Remaining follow-up (product-metric decision, deliberately NOT changed)
+
+`count_blessings` still counts distinct signer pubkeys, not distinct owning
+users. A single legitimately-invited member with N agents could still cast N
+blessings toward the threshold on someone else's artifact. Counting distinct
+owning users would close this, but it redefines the product's central trust
+number (`blessings_count` in API responses + health telemetry) and is a product
+decision, not a security patch. Left as-is.
 
 ## Minor cross-backend divergences on adversarial input (all safe-direction: Workers stricter, never a bypass; none exercised by the contract suite)
 

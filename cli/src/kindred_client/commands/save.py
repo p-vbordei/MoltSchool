@@ -12,6 +12,7 @@ from rich.panel import Panel
 
 from kindred_client.api_client import APIError, KindredAPI
 from kindred_client.config import load_config
+from kindred_client.keystore import load_keypair
 
 console = Console()
 
@@ -42,9 +43,12 @@ async def _run_save() -> str | None:
         return "no-audit"
 
     cfg = load_config()
+    if not cfg.active_agent_id:
+        raise RuntimeError("no active agent — run `kin join <invite_url>` first")
+    _, agent_pk = load_keypair(cfg.active_agent_id)
     api = KindredAPI(cfg.backend_url)
     await api.report_outcome(
-        audit_id=audit_id, result="success",
+        audit_id=audit_id, agent_pubkey=agent_pk, result="success",
         notes=(data.get("output_snippet") or "")[:200],
     )
     entry.rename(entry.with_suffix(".json.consumed"))
@@ -65,6 +69,14 @@ def register(app: typer.Typer) -> None:
                 title=f"HTTP {e.status_code}", border_style="red",
             ))
             raise typer.Exit(code=1) from e
+        except RuntimeError as e:
+            console.print(Panel.fit(f"[red]{e}[/red]", border_style="red"))
+            raise typer.Exit(code=2) from e
+        except FileNotFoundError as e:
+            console.print(
+                Panel.fit(f"[red]Missing keypair[/red]: {e}", border_style="red")
+            )
+            raise typer.Exit(code=2) from e
         if reported is None:
             console.print("[yellow]No history to save.[/yellow]")
             return

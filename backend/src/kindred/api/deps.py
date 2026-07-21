@@ -4,6 +4,7 @@ from fastapi import Depends, Header, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from kindred.config import Settings
+from kindred.crypto.keys import str_to_pubkey
 from kindred.db import make_engine, make_session_factory
 from kindred.embeddings.provider import EmbeddingProvider, get_provider
 from kindred.storage.object_store import (
@@ -68,19 +69,42 @@ async def db_session() -> AsyncIterator[AsyncSession]:
             raise
 
 
-def get_embedding_provider() -> EmbeddingProvider:
+def get_embedding_provider() -> EmbeddingProvider | None:
+    """None in lexical mode (the default) — no embedding computed, no API call.
+
+    `"openai"`/`"fake"` still resolve to a real provider via `get_provider`.
+    """
     global _provider
+    settings = get_settings()
+    if settings.embedding_provider == "lexical":
+        return None
     if _provider is None:
-        _provider = get_provider(get_settings())
+        _provider = get_provider(settings)
     return _provider
 
 
 async def require_owner_pubkey(x_owner_pubkey: str = Header(...)) -> bytes:
-    """Dev-mode auth: owner sends pubkey in header. Plan 06 replaces with OAuth tokens."""
+    """Dev-mode auth: owner sends pubkey in header. Plan 06 replaces with OAuth tokens.
+
+    Only validates the header's FORMAT — callers still need to check the
+    parsed pubkey actually owns whatever it's being used to act on (see
+    routers/rollback.py).
+    """
     if not x_owner_pubkey.startswith("ed25519:"):
         raise HTTPException(status_code=401, detail="expected ed25519:hex prefix")
     try:
         return bytes.fromhex(x_owner_pubkey[len("ed25519:"):])
+    except ValueError as e:
+        raise HTTPException(status_code=401, detail=str(e)) from e
+
+
+async def require_agent_pubkey(x_agent_pubkey: str = Header(...)) -> bytes:
+    """Same shape as ask.py/network_health.py/memberships.py's local parser
+    (kept here as the canonical copy for new call sites): missing header ->
+    FastAPI's own 422 (Header(...) is required); malformed -> 401.
+    """
+    try:
+        return str_to_pubkey(x_agent_pubkey)
     except ValueError as e:
         raise HTTPException(status_code=401, detail=str(e)) from e
 
@@ -92,5 +116,6 @@ __all__ = [
     "get_object_store",
     "get_session_factory",
     "get_settings",
+    "require_agent_pubkey",
     "require_owner_pubkey",
 ]

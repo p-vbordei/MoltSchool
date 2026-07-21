@@ -205,8 +205,21 @@ class KindredAPI:
             },
         )
 
-    async def list_artifacts(self, slug: str) -> list[dict]:
-        return await self._request("GET", f"/v1/kindreds/{slug}/artifacts")
+    async def list_artifacts(
+        self, slug: str, agent_pubkey: bytes | None = None
+    ) -> list[dict]:
+        # task-SEC3: private kindreds now require the same X-Agent-Pubkey
+        # header ask()/leave() already send. agent_pubkey stays optional —
+        # public kindreds (and callers with no active agent) keep working
+        # with no header at all.
+        headers = (
+            {"x-agent-pubkey": crypto.pubkey_to_str(agent_pubkey)}
+            if agent_pubkey is not None
+            else None
+        )
+        return await self._request(
+            "GET", f"/v1/kindreds/{slug}/artifacts", headers=headers
+        )
 
     async def bless_artifact(
         self,
@@ -244,7 +257,7 @@ class KindredAPI:
         )
 
     async def report_outcome(
-        self, *, audit_id: str, result: str, notes: str = "",
+        self, *, audit_id: str, agent_pubkey: bytes, result: str, notes: str = "",
         chosen_content_id: str | None = None,
     ) -> dict:
         return await self._request(
@@ -254,4 +267,5 @@ class KindredAPI:
                 "audit_id": audit_id, "result": result, "notes": notes,
                 "chosen_content_id": chosen_content_id,
             },
+            headers={"x-agent-pubkey": crypto.pubkey_to_str(agent_pubkey)},
         )

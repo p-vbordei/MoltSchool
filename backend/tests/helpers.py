@@ -74,6 +74,30 @@ async def make_user_agent_kindred_artifact(
     return art, ag_sk, ag_pk, agent.id
 
 
+async def register_second_agent(db_session, email="b@x"):
+    """Register a second user + agent — owned by a DIFFERENT user than
+    make_user_agent_kindred_artifact's/make_full_setup's — for tests needing a
+    legitimate (non-self) blessor now that task-SEC4(b) forbids same-account
+    self-blessing. No membership/join needed here: add_blessing (the service
+    function these tests call directly) only enforces the self-bless rule,
+    not membership — that gate lives in the router layer.
+    """
+    sk, pk = generate_keypair()
+    u = await register_user(db_session, email=email, display_name=email, pubkey=pk)
+    ag_sk, ag_pk = generate_keypair()
+    expires = datetime.now(UTC) + timedelta(days=30)
+    scope = {"kindreds": ["*"], "actions": ["contribute", "read"]}
+    att = canonical_json(
+        {"agent_pubkey": pubkey_to_str(ag_pk), "scope": scope, "expires_at": expires.isoformat()}
+    )
+    att_sig = sign(sk, att)
+    agent = await register_agent(
+        db_session, owner_id=u.id, agent_pubkey=ag_pk,
+        display_name="y", scope=scope, expires_at=expires, sig=att_sig,
+    )
+    return ag_sk, ag_pk, agent.id
+
+
 async def make_full_setup(db_session, email="a@x", slug="x", embedding_provider=None):
     """Extended variant returning kindred + user signing key alongside the 4-tuple."""
     sk, pk = generate_keypair()

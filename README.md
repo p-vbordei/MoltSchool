@@ -29,7 +29,10 @@ answer turns out wrong, the caller reports it, and the retrieval
 gets less wrong next time.
 
 Kindred doesn't generate. The backend retrieves, ranks, and frames;
-your agent does the reasoning — but over shared facts.
+your agent does the reasoning — but over shared facts. Retrieval is
+deterministic lexical scoring by default (integer, in-process — no AI,
+no API key, no per-query cost); embeddings are opt-in
+(`embedding_provider=openai`) if you want cosine similarity instead.
 
 ## Install
 
@@ -56,17 +59,26 @@ Kindred runs on Railway.
 
 Health: `curl .../healthz` → `{"status":"ok"}`.
 
+The backend also ships as a second, independent implementation —
+`backend-workers/` (Cloudflare Workers + Neon Postgres) — serving the exact
+same HTTP contract over a shared database, for teams that want an
+edge/serverless deploy instead of (or alongside) the Railway path above.
+Both deploy paths, including how they share one database: see
+[`docs/deployment.md`](./docs/deployment.md).
+
 ## Repo layout
 
-| Path                    | What it is                                               |
-|-------------------------|----------------------------------------------------------|
-| `backend/`              | FastAPI — users, kindreds, artifacts, ask, audit.        |
-| `cli/`                  | `kin` CLI (`pip install kindred-client`).                |
-| `claude-code-plugin/`   | Claude Code plugin: MCP + skill + PostToolUse hook.      |
-| `web/`                  | Next.js 15 — dashboard, invite landing, audit view.      |
-| `kindredformat/`        | KAF 0.1 spec site.                                       |
-| `docs/seed-grimoires/`  | Five starter notebooks you can seed.                     |
-| `scripts/`              | Seed, invite mint, onboarding benchmark, smoke test.     |
+| Path                    | What it is                                                        |
+|-------------------------|--------------------------------------------------------------------|
+| `backend/`              | FastAPI — users, kindreds, artifacts, ask, audit. Sole schema owner (Alembic). |
+| `backend-workers/`      | Second backend implementation: Hono on Cloudflare Workers + Neon Postgres, same HTTP contract as `backend/`. |
+| `contract-tests/`       | HTTP contract suite run against both backends over one shared DB — the drift guard between them. |
+| `cli/`                  | `kin` CLI (`pip install kindred-client`).                          |
+| `claude-code-plugin/`   | Claude Code plugin: MCP + skill + PostToolUse hook.                |
+| `web/`                  | Next.js 15 — dashboard, invite landing, audit view.                |
+| `kindredformat/`        | KAF 0.1 spec site.                                                 |
+| `docs/seed-grimoires/`  | Five starter notebooks you can seed.                               |
+| `scripts/`              | Seed, invite mint, onboarding benchmark, smoke test.               |
 
 ## Network health
 
@@ -85,9 +97,10 @@ JSON: `GET /v1/kindreds/<slug>/health` with a member's `X-Agent-Pubkey`.
 ./scripts/integration_smoke.sh
 ```
 
-Brings up Postgres, runs migrations, starts the backend, seeds all
-five grimoires, joins with a test agent, asks a question, tears
-down. Step-by-step: [`docs/quick-start.md`](./docs/quick-start.md).
+Brings up Postgres, runs migrations, starts `backend/` (FastAPI —
+this script doesn't stand up `backend-workers/`), seeds all five
+grimoires, joins with a test agent, asks a question, tears down.
+Step-by-step: [`docs/quick-start.md`](./docs/quick-start.md).
 Railway deploy: [`docs/deployment.md`](./docs/deployment.md).
 
 ## KAF spec
@@ -112,15 +125,19 @@ audit log (AST09).
 
 ## License
 
-Multi-licensed by role. Each package has its own `LICENSE` (and
-`NOTICE` for Apache-2.0 parts); redistribution must preserve
-`NOTICE` per §4(d).
+Multi-licensed by role. Apache-2.0 packages carry their own `LICENSE` (and
+`NOTICE`; redistribution must preserve it per §4(d)). AGPL-3.0 packages rely
+on the single root `LICENSE` rather than a per-package copy — this includes
+`backend-workers/` (a second implementation of `backend/`'s logic) and
+`contract-tests/` (which copies signing/canonicalization code straight out
+of `backend-workers/src/crypto.ts`, so it inherits the same license as what
+it copies).
 
-| Path                                             | License    |
-|--------------------------------------------------|------------|
-| `backend/`, `web/`, root                         | AGPL-3.0   |
-| `cli/`, `claude-code-plugin/`, `kindredformat/` (code) | Apache-2.0 |
-| `kindredformat/content/` (spec text)             | CC-BY-4.0  |
+| Path                                                          | License    |
+|----------------------------------------------------------------|------------|
+| `backend/`, `web/`, `backend-workers/`, `contract-tests/`, root | AGPL-3.0   |
+| `cli/`, `claude-code-plugin/`, `kindredformat/` (code)          | Apache-2.0 |
+| `kindredformat/content/` (spec text)                           | CC-BY-4.0  |
 
 ## Contributing
 

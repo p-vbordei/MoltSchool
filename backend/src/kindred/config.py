@@ -1,3 +1,5 @@
+import re
+
 from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -12,9 +14,15 @@ class Settings(BaseSettings):
     def _ensure_asyncpg_driver(cls, v: str) -> str:
         # Railway / Heroku / etc. export the sync scheme; SQLAlchemy async needs +asyncpg.
         if v.startswith("postgresql://"):
-            return "postgresql+asyncpg://" + v[len("postgresql://"):]
-        if v.startswith("postgres://"):
-            return "postgresql+asyncpg://" + v[len("postgres://"):]
+            v = "postgresql+asyncpg://" + v[len("postgresql://"):]
+        elif v.startswith("postgres://"):
+            v = "postgresql+asyncpg://" + v[len("postgres://"):]
+        # Managed Postgres (Neon, Railway, Heroku, Supabase) hands out URLs with
+        # libpq's `sslmode=`. asyncpg has no such kwarg and raises
+        # `TypeError: connect() got an unexpected keyword argument 'sslmode'`.
+        # Its equivalent is `ssl=`, which takes the same values.
+        if "+asyncpg://" in v:
+            v = re.sub(r"([?&])sslmode=", r"\1ssl=", v)
         return v
 
     object_store_endpoint: str
@@ -28,7 +36,10 @@ class Settings(BaseSettings):
     rate_limit_ask_per_min: int = 30
     rate_limit_contribute_per_hour: int = 10
     rate_limit_install_per_hour: int = 20
-    embedding_provider: str = "fake"
+    # "lexical" (default): deterministic integer scoring in app code, no AI/API
+    # cost. "openai": embedding-cosine, opt-in. "fake": deterministic hash
+    # embeddings, test-only.
+    embedding_provider: str = "lexical"
     openai_api_key: SecretStr | None = None
 
     @property

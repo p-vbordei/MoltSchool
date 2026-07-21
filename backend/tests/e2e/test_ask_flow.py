@@ -1,8 +1,11 @@
 """E2E: register → kindred → join → upload 3 artefacts → bless → ask → outcome.
 
 Covers the full Facilitator flow with real HTTP calls (no service-layer shortcuts).
-Uses the same FakeEmbeddingProvider path the test `api_test_deps` wires up, so
-the retrieval step actually runs cosine similarity.
+`embedding_provider` defaults to `"lexical"` and this suite doesn't override
+`get_embedding_provider`, so the retrieval step here runs the default lexical
+scoring path (see `kindred.facilitator.librarian._score_lexical`). The opt-in
+cosine path (`FakeEmbeddingProvider`) has its own end-to-end coverage in
+`tests/api/test_ask_api.py::test_ask_cosine_path_end_to_end`.
 """
 import base64
 from datetime import UTC, datetime, timedelta
@@ -67,7 +70,9 @@ async def test_ask_flow_end_to_end(e2e_client):
         e2e_client, "alice@x",
     )
 
-    # 2. Alice creates kindred with bless_threshold=1 (self-bless flips tier)
+    # 2. Alice creates kindred with bless_threshold=1 (a single legitimate
+    # bless flips tier — task-SEC4(b) forbids Alice self-blessing, so Bob
+    # blesses instead, in step 5 below)
     r = await e2e_client.post(
         "/v1/kindreds",
         json={"slug": "crew", "display_name": "Crew", "bless_threshold": 1},
@@ -116,12 +121,43 @@ async def test_ask_flow_end_to_end(e2e_client):
         "nginx-config", "nginx-config gzip pipeline for static assets",
     )
 
-    # 5. Bless postgres-bloat (threshold=1 → class-blessed)
+    # 5. Bob registers + joins, then blesses postgres-bloat (threshold=1 →
+    # class-blessed). task-SEC4(b): same-account self-blessing is forbidden,
+    # so this needs a genuinely different user's agent, not Alice's; that
+    # agent must also be a member since "crew" is private (task-SEC4(a)).
+    bob_sk, bob_pk, bob_ag_sk, bob_ag_pk, _ = await _register_user_agent(
+        e2e_client, "bob@x",
+    )
+    bob_inv_body = canonical_json({"kindred_id": kid, "seat": "bob"})
+    r = await e2e_client.post(
+        "/v1/kindreds/crew/invites",
+        json={
+            "expires_in_days": 7, "max_uses": 1,
+            "issuer_sig": sign(alice_sk, bob_inv_body).hex(),
+            "inv_body_b64": base64.b64encode(bob_inv_body).decode(),
+        },
+        headers={"x-owner-pubkey": pubkey_to_str(alice_pk)},
+    )
+    assert r.status_code == 201, r.text
+    bob_token = r.json()["token"]
+    bob_accept_body = canonical_json(
+        {"token": bob_token, "agent_pubkey": pubkey_to_str(bob_ag_pk)}
+    )
+    r = await e2e_client.post(
+        "/v1/join",
+        json={
+            "token": bob_token, "agent_pubkey": pubkey_to_str(bob_ag_pk),
+            "accept_sig": sign(bob_ag_sk, bob_accept_body).hex(),
+            "accept_body_b64": base64.b64encode(bob_accept_body).decode(),
+        },
+    )
+    assert r.status_code == 201, r.text
+
     r = await e2e_client.post(
         f"/v1/kindreds/crew/artifacts/{cid_pg}/bless",
         json={
-            "signer_pubkey": pubkey_to_str(alice_ag_pk),
-            "sig": sign(alice_ag_sk, cid_pg.encode()).hex(),
+            "signer_pubkey": pubkey_to_str(bob_ag_pk),
+            "sig": sign(bob_ag_sk, cid_pg.encode()).hex(),
         },
     )
     assert r.status_code == 201, r.text
@@ -140,15 +176,21 @@ async def test_ask_flow_end_to_end(e2e_client):
     assert body["provenance"][0]["logical_name"] == "postgres-bloat"
     assert body["provenance"][0]["tier"] == "class-blessed"
 
-    # 7. Report success
+    # 7. Report success — as the same agent that asked.
     r = await e2e_client.post(
         "/v1/ask/outcome",
         json={"audit_id": body["audit_id"], "result": "success"},
+        headers={"x-agent-pubkey": pubkey_to_str(alice_ag_pk)},
     )
     assert r.status_code == 200, r.text
 
-    # 8. List artefacte → postgres-bloat success rate == 1.0
-    r = await e2e_client.get("/v1/kindreds/crew/artifacts")
+    # 8. List artefacte → postgres-bloat success rate == 1.0. task-SEC3:
+    # private kindred, needs the same joined agent's identity.
+    r = await e2e_client.get(
+        "/v1/kindreds/crew/artifacts",
+        headers={"x-agent-pubkey": pubkey_to_str(alice_ag_pk)},
+    )
+    assert r.status_code == 200, r.text
     arts = r.json()
     pg = next(a for a in arts if a["content_id"] == cid_pg)
     assert pg["outcome_uses"] == 1

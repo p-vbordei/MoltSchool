@@ -15,6 +15,7 @@ adversarial corpus in `tests/adversarial/`.
 from __future__ import annotations
 
 import re
+import unicodedata
 from typing import NamedTuple
 
 
@@ -28,6 +29,13 @@ _ESCAPED_CLOSING_TAG = "&lt;/kin:artifact&gt;"
 _MAX_QUERY_LEN = 10_000
 # Control chars to strip: C0 except \t, \n, \r; plus DEL and C1.
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
+# Zero-width chars invisible to detection regexes but usable to split
+# keywords (ZWSP, ZWNJ, ZWJ, WORD JOINER, BOM/ZWNBSP).
+_ZERO_WIDTH_RE = re.compile("[\u200B\u200C\u200D\u2060\uFEFF]")
+# CR and the Unicode line/paragraph separators: JS's `.` treats these as
+# line terminators (unlike Python's) which breaks cross-engine matching —
+# collapse all three to a plain space before detection, on both backends.
+_LINE_SEP_RE = re.compile("[\r\u2028\u2029]")
 
 
 # Ordered: first list → first pattern wins when reporting; all hits collected.
@@ -126,13 +134,29 @@ def detect_injection_patterns(text: str) -> list[InjectionHit]:
 
 
 def sanitize_query(query: str) -> str:
-    """Strip control chars (except \\t\\n\\r) and enforce max length.
+    """Normalize, strip control chars (except \\t\\n\\r), and enforce max length.
 
-    Raises ValueError if query exceeds 10k chars — the caller maps this to HTTP 400.
+    Normalization (identical on the TS backend, see sanitizer.ts):
+      1. NFKC-normalize — folds lookalike codepoints (e.g. U+212A KELVIN SIGN
+         -> "K") so the case-insensitive detection patterns catch them.
+      2. Strip zero-width chars — closes over-detection where a zero-width
+         char sits inside what should read as one word.
+      3. Collapse CR / LINE SEPARATOR / PARAGRAPH SEPARATOR to a plain space —
+         these are JS line terminators (unlike Python's) that would otherwise
+         make TS and Python detection diverge on multi-line payloads.
+
+    `len()` already counts code points, so the length cap below is correct
+    without extra handling.
+
+    Raises ValueError if the normalized query exceeds 10k code points — the
+    caller maps this to HTTP 400.
     """
-    if len(query) > _MAX_QUERY_LEN:
-        raise ValueError(f"query too long: {len(query)} > {_MAX_QUERY_LEN}")
-    return _CONTROL_CHARS_RE.sub("", query)
+    normalized = unicodedata.normalize("NFKC", query)
+    normalized = _ZERO_WIDTH_RE.sub("", normalized)
+    normalized = _LINE_SEP_RE.sub(" ", normalized)
+    if len(normalized) > _MAX_QUERY_LEN:
+        raise ValueError(f"query too long: {len(normalized)} > {_MAX_QUERY_LEN}")
+    return _CONTROL_CHARS_RE.sub("", normalized)
 
 
 def frame_artifact(

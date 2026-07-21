@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from kindred.api.deps import (
     db_session,
     get_embedding_provider,
+    get_object_store,
     get_settings,
 )
 from kindred.api.schemas.ask import AskReq, AskResp, ProvenanceChip
@@ -35,6 +36,7 @@ from kindred.facilitator.sanitizer import (
 from kindred.services.audit import append_audit
 from kindred.services.blessings import compute_tier
 from kindred.services.kindreds import get_kindred_by_slug
+from kindred.storage.object_store import ObjectStore
 
 router = APIRouter()
 
@@ -55,7 +57,8 @@ async def ask(
     slug: str,
     req: AskReq,
     session: AsyncSession = Depends(db_session),
-    provider: EmbeddingProvider = Depends(get_embedding_provider),
+    provider: EmbeddingProvider | None = Depends(get_embedding_provider),
+    store: ObjectStore = Depends(get_object_store),
     settings: Settings = Depends(get_settings),
     agent_pubkey: bytes = Depends(_parse_agent_pubkey),
 ):
@@ -100,7 +103,7 @@ async def ask(
 
     # Retrieve (validity filter inside — I6)
     scored, expired_shadow = await retrieve_top_k(
-        session, kindred_id=k.id, query=q, provider=provider, k=req.k,
+        session, kindred_id=k.id, query=q, provider=provider, store=store, k=req.k,
     )
     # Compute tier alongside score — keep a single ordered list.
     scored_with_tier: list[tuple] = []

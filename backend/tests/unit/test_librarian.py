@@ -5,7 +5,8 @@ import pytest
 from kindred.crypto.content_id import compute_content_id
 from kindred.crypto.keys import sign
 from kindred.embeddings.provider import FakeEmbeddingProvider
-from kindred.facilitator.librarian import _cosine, retrieve_top_k
+from kindred.facilitator.librarian import _cosine, retrieve_top_k, tokenize
+from kindred.models.artifact import Artifact
 from kindred.services.artifacts import upload_artifact
 from kindred.storage.object_store import InMemoryObjectStore
 from tests.helpers import make_full_setup
@@ -153,3 +154,149 @@ async def test_retrieve_top_k_returns_expired_shadow_count(db_session):
     all_names = [a.logical_name for a, _ in scored_all]
     assert "stale-topic" in all_names
     assert shadow_all == 0
+
+
+# --- Lexical scorer (Task F1) ---------------------------------------------
+# Golden vectors below are ported verbatim into
+# backend-workers/test/librarian.test.ts — keep both sides in sync.
+
+
+def test_tokenize_golden_vector():
+    """Pins the \\p{L}\\p{N}_ vs \\w trap: NFKC-normalize, lowercase, extract
+    unicode word tokens (underscore-joined café_x stays one token)."""
+    assert tokenize("How do we structure commits? café_x") == [
+        "how", "do", "we", "structure", "commits", "café_x",
+    ]
+
+
+async def _add_raw_artifact(
+    session, store, *, kindred_id, content_id, logical_name, tags, body,
+    valid_until=None,
+):
+    """Construct an Artifact row directly (bypassing upload_artifact's sig
+    checks) so the golden fixture can pin exact content_id strings for the
+    tiebreak assertion instead of leaving it to hash coincidence."""
+    body_cid = f"sha256:body-of-{content_id}"
+    await store.put(body_cid, body)
+    vu = valid_until or (datetime.now(UTC) + timedelta(days=30))
+    art = Artifact(
+        content_id=content_id, kindred_id=kindred_id, type="routine",
+        logical_name=logical_name, author_pubkey=b"\x00" * 32, author_sig=b"\x00" * 64,
+        valid_from=datetime.now(UTC) - timedelta(days=1), valid_until=vu,
+        tags=tags, embedding=None, body_content_id=body_cid,
+    )
+    session.add(art)
+    await session.flush()
+    return art
+
+
+@pytest.mark.asyncio
+async def test_lexical_scoring_golden_vector_and_tiebreak(db_session):
+    """3-artifact fixture, query='postgres bloat vacuum':
+      - artifact-a:      logical_name + body both hit → score 7 (3+3+1)
+      - artifact-b-tie:  three distinct body-only hits → score 3 (1+1+1)
+      - artifact-c-tie:  one logical_name hit          → score 3 (3+0+0)
+    b-tie and c-tie land on an equal score by construction — the tiebreak
+    (content_id ascending) must put artifact-b-tie before artifact-c-tie.
+    These exact scores/order are the golden vector ported to the TS test.
+    """
+    setup = await make_full_setup(db_session, slug="lex1")  # default: no embedding
+    store = InMemoryObjectStore()
+    kid = setup["kindred"].id
+
+    await _add_raw_artifact(
+        db_session, store, kindred_id=kid, content_id="sha256:artifact-a",
+        logical_name="postgres-bloat", tags=["database", "tuning"],
+        body=b"VACUUM FULL removes bloat from tables",
+    )
+    await _add_raw_artifact(
+        db_session, store, kindred_id=kid, content_id="sha256:artifact-c-tie",
+        logical_name="vacuum-basics", tags=["cleanup"],
+        body=b"general cleanup guidance for busy teams",
+    )
+    await _add_raw_artifact(
+        db_session, store, kindred_id=kid, content_id="sha256:artifact-b-tie",
+        logical_name="pgvector-notes", tags=["database"],
+        body=b"postgres bloat notes and vacuum tips",
+    )
+
+    scored, shadow = await retrieve_top_k(
+        db_session, kindred_id=kid, query="postgres bloat vacuum",
+        provider=None, store=store, k=10,
+    )
+    assert [(a.content_id, s) for a, s in scored] == [
+        ("sha256:artifact-a", 7),
+        ("sha256:artifact-b-tie", 3),
+        ("sha256:artifact-c-tie", 3),
+    ]
+    assert all(isinstance(s, int) for _, s in scored)
+    assert shadow == 0
+
+
+@pytest.mark.asyncio
+async def test_lexical_scoring_excludes_zero_score(db_session):
+    setup = await make_full_setup(db_session, slug="lex-zero")
+    store = InMemoryObjectStore()
+    kid = setup["kindred"].id
+    await _add_raw_artifact(
+        db_session, store, kindred_id=kid, content_id="sha256:unrelated",
+        logical_name="react-hooks", tags=["frontend"], body=b"useEffect cleanup patterns",
+    )
+    scored, _ = await retrieve_top_k(
+        db_session, kindred_id=kid, query="postgres bloat vacuum",
+        provider=None, store=store, k=10,
+    )
+    names = [a.content_id for a, _ in scored]
+    assert "sha256:unrelated" not in names
+
+
+@pytest.mark.asyncio
+async def test_lexical_scoring_respects_expired_shadow_tail(db_session):
+    """Same shared tail as cosine mode: expired shadow counted over the
+    naive pre-filter top-k; returned list is fresh rows re-sliced to k."""
+    setup = await make_full_setup(db_session, slug="lex-shadow")
+    store = InMemoryObjectStore()
+    kid = setup["kindred"].id
+    expired = datetime.now(UTC) - timedelta(days=1)
+    await _add_raw_artifact(
+        db_session, store, kindred_id=kid, content_id="sha256:expired-best",
+        logical_name="postgres-bloat", tags=[], body=b"postgres bloat vacuum",
+        valid_until=expired,
+    )
+    await _add_raw_artifact(
+        db_session, store, kindred_id=kid, content_id="sha256:fresh-lower",
+        logical_name="misc", tags=[], body=b"postgres notes",
+    )
+    scored, shadow = await retrieve_top_k(
+        db_session, kindred_id=kid, query="postgres bloat vacuum",
+        provider=None, store=store, k=1,
+    )
+    names = [a.content_id for a, _ in scored]
+    assert "sha256:expired-best" not in names
+    assert "sha256:fresh-lower" in names
+    assert shadow == 1
+
+
+@pytest.mark.asyncio
+async def test_lexical_scoring_missing_body_scores_from_name_and_tags(db_session):
+    """If body_content_id is unset (or missing from the store), body text is
+    treated as empty — score still comes from logical_name/tags, no failure."""
+    setup = await make_full_setup(db_session, slug="lex-nobody")
+    kid = setup["kindred"].id
+    art = Artifact(
+        content_id="sha256:no-body", kindred_id=kid, type="routine",
+        logical_name="postgres-bloat", author_pubkey=b"\x00" * 32,
+        author_sig=b"\x00" * 64,
+        valid_from=datetime.now(UTC) - timedelta(days=1),
+        valid_until=datetime.now(UTC) + timedelta(days=30),
+        tags=[], embedding=None, body_content_id=None,
+    )
+    db_session.add(art)
+    await db_session.flush()
+
+    scored, _ = await retrieve_top_k(
+        db_session, kindred_id=kid, query="postgres bloat", provider=None,
+        store=InMemoryObjectStore(), k=10,
+    )
+    results = {a.content_id: s for a, s in scored}
+    assert results["sha256:no-body"] == 6  # postgres(3) + bloat(3), no body

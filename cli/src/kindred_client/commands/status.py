@@ -9,12 +9,23 @@ from rich.table import Table
 
 from kindred_client.api_client import APIError, KindredAPI
 from kindred_client.config import load_config
+from kindred_client.keystore import load_keypair
 
 console = Console()
 
 
 async def _gather_rows() -> list[dict]:
     cfg = load_config()
+    # task-SEC3: private kindreds now require an agent identity to list
+    # artifacts. Load the active agent's pubkey once (if any) so private
+    # rows still populate instead of surfacing "HTTP 422" — same
+    # best-effort tolerance leave.py already applies for "no active agent".
+    agent_pubkey: bytes | None = None
+    if cfg.active_agent_id:
+        try:
+            _, agent_pubkey = load_keypair(cfg.active_agent_id)
+        except FileNotFoundError:
+            agent_pubkey = None
     rows: list[dict] = []
     for entry in cfg.kindreds:
         api = KindredAPI(entry.backend_url)
@@ -30,7 +41,7 @@ async def _gather_rows() -> list[dict]:
             k = await api.get_kindred_by_slug(entry.slug)
             row["name"] = k.get("display_name", "-")
             row["description"] = k.get("description", "")
-            arts = await api.list_artifacts(entry.slug)
+            arts = await api.list_artifacts(entry.slug, agent_pubkey=agent_pubkey)
             row["artifact_count"] = len(arts or [])
         except APIError as e:
             row["error"] = f"HTTP {e.status_code}"

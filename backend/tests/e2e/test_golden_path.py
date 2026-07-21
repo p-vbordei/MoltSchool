@@ -57,6 +57,35 @@ async def test_golden_path_end_to_end(e2e_client):
     assert r.status_code == 201, r.text
     kid = r.json()["id"]
 
+    # 2.5. Alice's agent joins her own kindred. task-SEC4(a): heist-crew is
+    # private (is_public defaults False) and upload now requires the AUTHOR
+    # to be a member — creating the kindred alone doesn't grant that, so
+    # Alice claims a seat via a self-issued invite before she uploads below.
+    self_inv_body = canonical_json({"kindred_id": kid, "seat": "alice"})
+    r = await e2e_client.post(
+        "/v1/kindreds/heist-crew/invites",
+        json={
+            "expires_in_days": 7,
+            "max_uses": 1,
+            "issuer_sig": sign(alice_sk, self_inv_body).hex(),
+            "inv_body_b64": base64.b64encode(self_inv_body).decode(),
+        },
+        headers={"x-owner-pubkey": pubkey_to_str(alice_pk)},
+    )
+    assert r.status_code == 201, r.text
+    self_invite_token = r.json()["token"]
+    self_accept_body = canonical_json({"invite_token": self_invite_token})
+    r = await e2e_client.post(
+        "/v1/join",
+        json={
+            "token": self_invite_token,
+            "agent_pubkey": pubkey_to_str(alice_ag_pk),
+            "accept_sig": sign(alice_ag_sk, self_accept_body).hex(),
+            "accept_body_b64": base64.b64encode(self_accept_body).decode(),
+        },
+    )
+    assert r.status_code == 201, r.text
+
     # 3. Alice issues invite for Bob
     inv_body = canonical_json({"kindred_id": kid})
     r = await e2e_client.post(
@@ -163,8 +192,14 @@ async def test_golden_path_end_to_end(e2e_client):
     )
     assert r.status_code == 201, r.text
 
-    # 9. List artifacts — expect tier class-blessed
-    r = await e2e_client.get("/v1/kindreds/heist-crew/artifacts")
+    # 9. List artifacts — expect tier class-blessed. task-SEC3: private
+    # kindred, needs a joined member's identity — Bob joined via invite in
+    # step 4, so his identity is what proves membership here.
+    r = await e2e_client.get(
+        "/v1/kindreds/heist-crew/artifacts",
+        headers={"x-agent-pubkey": pubkey_to_str(bob_ag_pk)},
+    )
+    assert r.status_code == 200, r.text
     arts = r.json()
     assert len(arts) == 1
     assert arts[0]["tier"] == "class-blessed"

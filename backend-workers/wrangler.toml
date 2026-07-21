@@ -1,0 +1,21 @@
+name = "kindred-backend-workers"
+main = "src/index.ts"
+compatibility_date = "2025-07-01"
+compatibility_flags = ["nodejs_compat"]
+
+# DATABASE_URL, FACILITATOR_SIGNING_KEY_HEX set via `wrangler secret put`.
+# Rate limits via [vars] below.
+#
+# This backend is lexical-only retrieval — no embedding provider config
+# exists here (that's an opt-in feature on the Python backend only, see
+# backend/src/kindred/embeddings). There is deliberately no EMBEDDING_PROVIDER
+# or OPENAI_API_KEY var/secret in this file.
+#
+# Rate limiting (src/ratelimit.ts) is backed by a Neon counter table, not the
+# Workers native Rate Limiting binding: that binding's `simple.period` only
+# accepts 10 or 60 seconds, so the per-HOUR contribute/install limits below
+# aren't expressible with it.
+[vars]
+RATE_LIMIT_ASK_PER_MIN = "30"
+RATE_LIMIT_CONTRIBUTE_PER_HOUR = "10"
+RATE_LIMIT_INSTALL_PER_HOUR = "20"

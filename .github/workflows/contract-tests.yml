@@ -1,0 +1,95 @@
+name: contract-tests
+# NOT on the PR path — this needs a live Postgres both backend servers can
+# share, which a GitHub-hosted PR runner can't provide the way the offline
+# backend/cli/web/backend-workers CI jobs can. Run manually
+# (Actions -> contract-tests -> Run workflow) or on the schedule below.
+# See contract-tests/README.md, "Continuous integration", for the required
+# repo secrets and what this asserts.
+on:
+  workflow_dispatch: {}
+  schedule:
+    - cron: "0 7 * * *" # daily, 07:00 UTC
+
+jobs:
+  contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      KINDRED_DATABASE_URL: ${{ secrets.CONTRACT_TEST_DATABASE_URL }}
+      KINDRED_OBJECT_STORE_ENDPOINT: postgres
+      KINDRED_FACILITATOR_SIGNING_KEY_HEX: ${{ secrets.CONTRACT_TEST_SIGNING_KEY_HEX }}
+      KINDRED_EMBEDDING_PROVIDER: lexical
+      DATABASE_URL: ${{ secrets.CONTRACT_TEST_DATABASE_URL }}
+      FACILITATOR_SIGNING_KEY_HEX: ${{ secrets.CONTRACT_TEST_SIGNING_KEY_HEX }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v3
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Check required secrets are set
+        run: |
+          if [ -z "$KINDRED_DATABASE_URL" ] || [ -z "$KINDRED_FACILITATOR_SIGNING_KEY_HEX" ]; then
+            echo "::error::CONTRACT_TEST_DATABASE_URL and/or CONTRACT_TEST_SIGNING_KEY_HEX repo secrets are not set — see contract-tests/README.md" >&2
+            exit 1
+          fi
+
+      - name: Install backend deps
+        working-directory: backend
+        run: uv sync
+
+      - name: Run migrations (idempotent — safe against an already-current DB)
+        working-directory: backend
+        run: uv run alembic upgrade head
+
+      - name: Install backend-workers deps
+        working-directory: backend-workers
+        run: npm ci
+
+      - name: Install contract-tests deps
+        working-directory: contract-tests
+        run: npm ci
+
+      - name: Start FastAPI backend
+        working-directory: backend
+        run: |
+          nohup uv run uvicorn kindred.api.main:app --host 127.0.0.1 --port 8000 \
+              > /tmp/backend.log 2>&1 &
+          for i in {1..30}; do
+              curl -sf http://127.0.0.1:8000/healthz && break
+              sleep 1
+          done
+
+      - name: Start Workers backend
+        working-directory: backend-workers
+        run: |
+          # wrangler dev reads .dev.vars for local secrets — not committed,
+          # written here from repo secrets for this job only.
+          cat > .dev.vars <<VARS
+          DATABASE_URL=${DATABASE_URL}
+          FACILITATOR_SIGNING_KEY_HEX=${FACILITATOR_SIGNING_KEY_HEX}
+          VARS
+          nohup npx wrangler dev --port 8787 > /tmp/workers.log 2>&1 &
+          for i in {1..30}; do
+              curl -sf http://127.0.0.1:8787/healthz && break
+              sleep 1
+          done
+
+      - name: Run contract suite against both backends
+        working-directory: contract-tests
+        env:
+          BACKENDS: http://127.0.0.1:8000,http://127.0.0.1:8787
+          WORKERS_BASE_URL: http://127.0.0.1:8787
+          TEST_DATABASE_URL: ${{ secrets.CONTRACT_TEST_DATABASE_URL }}
+        run: npx vitest run
+
+      - name: Backend logs on failure
+        if: failure()
+        run: |
+          echo "--- backend (FastAPI) ---"; cat /tmp/backend.log || true
+          echo "--- backend-workers (wrangler dev) ---"; cat /tmp/workers.log || true

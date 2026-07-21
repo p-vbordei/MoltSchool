@@ -3,9 +3,13 @@ from uuid import UUID
 
 from sqlalchemy import select
 
+from kindred.api.deps import get_embedding_provider
+from kindred.api.main import app
 from kindred.crypto.keys import generate_keypair, pubkey_to_str, sign
+from kindred.embeddings.provider import FakeEmbeddingProvider
 from kindred.models.audit import AuditLog
 from tests.api.helpers import (
+    register_and_join_second_agent,
     setup_user_agent_kindred,
     upload_artifact_via_api,
 )
@@ -16,11 +20,14 @@ async def test_ask_returns_audit_and_artifacts(api_client):
         api_client, slug="askk", bless_threshold=1, join_agent=True,
     )
     cid = await upload_artifact_via_api(api_client, fx, logical_name="postgres-bloat")
-    # bless so it passes the default class-blessed filter
+    # bless so it passes the default class-blessed filter. task-SEC4(b):
+    # same-account self-blessing is forbidden — use a different user's
+    # (joined, private kindred) agent.
+    blesser = await register_and_join_second_agent(api_client, fx)
     r = await api_client.post(
         f"/v1/kindreds/{fx.slug}/artifacts/{cid}/bless",
-        json={"signer_pubkey": pubkey_to_str(fx.ag_pk),
-              "sig": sign(fx.ag_sk, cid.encode()).hex()},
+        json={"signer_pubkey": pubkey_to_str(blesser.ag_pk),
+              "sig": sign(blesser.ag_sk, cid.encode()).hex()},
     )
     assert r.status_code == 201, r.text
 
@@ -94,16 +101,17 @@ async def test_ask_audit_payload_includes_retrieval_metadata(api_client, api_tes
     )
     cid = await upload_artifact_via_api(api_client, fx, logical_name="commit-style")
     # bless so it passes the class-blessed filter
+    blesser = await register_and_join_second_agent(api_client, fx)
     r = await api_client.post(
         f"/v1/kindreds/{fx.slug}/artifacts/{cid}/bless",
-        json={"signer_pubkey": pubkey_to_str(fx.ag_pk),
-              "sig": sign(fx.ag_sk, cid.encode()).hex()},
+        json={"signer_pubkey": pubkey_to_str(blesser.ag_pk),
+              "sig": sign(blesser.ag_sk, cid.encode()).hex()},
     )
     assert r.status_code == 201, r.text
 
     resp = await api_client.post(
         f"/v1/kindreds/{fx.slug}/ask",
-        json={"query": "how do I structure commits", "k": 3},
+        json={"query": "structure commit", "k": 3},
         headers={"x-agent-pubkey": pubkey_to_str(fx.ag_pk)},
     )
     assert resp.status_code == 200, resp.text
@@ -120,5 +128,38 @@ async def test_ask_audit_payload_includes_retrieval_metadata(api_client, api_tes
     assert "scores" in p and isinstance(p["scores"], list)
     assert "tiers" in p and isinstance(p["tiers"], list)
     assert "expired_shadow_hits" in p and isinstance(p["expired_shadow_hits"], int)
+    # Guard against the assertions below going vacuously true on an empty payload.
+    assert len(p["artifact_ids_returned"]) >= 1
     assert len(p["scores"]) == len(p["artifact_ids_returned"])
     assert len(p["tiers"]) == len(p["artifact_ids_returned"])
+
+
+async def test_ask_cosine_path_end_to_end(api_client, api_test_deps):
+    """Opt-in embedding-cosine retrieval (embedding_provider != "lexical") still
+    works end to end: upload computes an embedding, /ask scores via cosine
+    similarity (kindred.facilitator.librarian._score_cosine) instead of the
+    lexical default, and returns the artefact."""
+    app.dependency_overrides[get_embedding_provider] = lambda: FakeEmbeddingProvider()
+
+    fx = await setup_user_agent_kindred(
+        api_client, slug="askk6", bless_threshold=1, join_agent=True,
+    )
+    cid = await upload_artifact_via_api(api_client, fx, logical_name="postgres-bloat")
+    blesser = await register_and_join_second_agent(api_client, fx)
+    r = await api_client.post(
+        f"/v1/kindreds/{fx.slug}/artifacts/{cid}/bless",
+        json={"signer_pubkey": pubkey_to_str(blesser.ag_pk),
+              "sig": sign(blesser.ag_sk, cid.encode()).hex()},
+    )
+    assert r.status_code == 201, r.text
+
+    r = await api_client.post(
+        f"/v1/kindreds/{fx.slug}/ask",
+        json={"query": "postgres bloat vacuum", "k": 5},
+        headers={"x-agent-pubkey": pubkey_to_str(fx.ag_pk)},
+    )
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["audit_id"]
+    assert len(body["artifacts"]) >= 1
+    assert body["artifacts"][0]["content_id"] == cid

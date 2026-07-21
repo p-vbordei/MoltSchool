@@ -1,9 +1,41 @@
-# Deployment — Kindred on Railway
+# Deployment
+
+Kindred's backend logic ships as **two independent implementations** —
+`backend/` (FastAPI/Python) and `backend-workers/` (Hono/TypeScript on
+Cloudflare Workers) — that read and write the **same** Postgres schema.
+Whichever path(s) you deploy, there is exactly one schema owner: `backend/`'s
+Alembic migrations. You run them once against your database; after that,
+either backend (or both, at once, against the same DB) works.
+
+Two supported deploy paths:
+
+- **Path A — FastAPI anywhere.** Node-less: just Python + `uv`/Docker. Runs
+  on Railway, Fly, a bare VM, any container host. This is what's live today
+  (see "Live deployment" in the root `README.md`).
+- **Path B — Workers + Neon.** `backend-workers/` deployed to Cloudflare's
+  edge via `wrangler`, `web/` deployed via OpenNext, both against a
+  [Neon](https://neon.tech) serverless Postgres.
+
+They aren't mutually exclusive — `contract-tests/` runs both at once against
+one shared database precisely to prove they interoperate (an artifact
+published through one is immediately readable through the other; see
+`contract-tests/README.md`).
+
+Two operational caveats worth reading before you rely on either path in
+production: see "Known operational caveats" at the end of this doc.
+
+---
+
+## Path A: FastAPI anywhere (current live deployment: Railway)
 
 This project is deployed to [Railway](https://railway.com) as 4 services
-on a single project. This doc covers (a) the architecture, (b) how to
+on a single project. This section covers (a) the architecture, (b) how to
 redeploy or stand up a fresh copy, and (c) the seven failure modes we
-hit on first deploy so you don't repeat them.
+hit on first deploy so you don't repeat them. None of this is
+Railway-specific in principle — the same Dockerfile (`backend/Dockerfile`)
+runs `alembic upgrade head && uvicorn ...` on any container host, and
+`uv run uvicorn kindred.api.main:app` runs directly on any machine with
+Python + `uv` and no Node.js at all.
 
 **Live project id:** `76eb1167-4e23-40bc-8524-89f3d7a17e96`
 (`Vlad Bordei's Projects` workspace).
@@ -41,6 +73,7 @@ value.
 | `KINDRED_OBJECT_STORE_BUCKET`         | (omit — not needed in `postgres` mode)                             |
 | `KINDRED_FACILITATOR_SIGNING_KEY_HEX` | 64-char hex — `python3 -c 'import secrets;print(secrets.token_hex(32))'` |
 | `KINDRED_ENV`                         | `prod`                                                             |
+| `KINDRED_EMBEDDING_PROVIDER`          | `lexical` (default — omit to get it). Deterministic integer scoring in app code, no AI, no API key. Set to `openai` + add `KINDRED_OPENAI_API_KEY` only if you want cosine-embedding retrieval instead. |
 | `RAILWAY_DOCKERFILE_PATH`             | `Dockerfile`                                                       |
 
 `config.py` auto-rewrites the sync `postgresql://` URL Railway provides
@@ -347,3 +380,116 @@ care about first.
 4. **Publish `kindred-client` to PyPI.** Current invite flow uses `pip install ./cli`.
 5. **Rotate the admin API token** used during initial setup if it was exposed during iteration.
 6. **Schedule PITR drills.** Railway Postgres has automatic backups; verify restore works.
+
+---
+
+## Path B: Workers + Neon
+
+`backend-workers/` (Hono on Cloudflare Workers) deployed against
+[Neon](https://neon.tech) serverless Postgres, with `web/` deployed via
+OpenNext to the same Cloudflare account. Everything below is verified against
+a live Neon database; `wrangler deploy` and the OpenNext `cf:deploy` step
+were not executed live in this pass (no Cloudflare account in scope here) —
+their command syntax was confirmed via `--help` and `cf:build` was run
+successfully end to end.
+
+### 1. Create the Neon project
+
+Simplest path: [console.neon.tech](https://console.neon.tech) → "New
+Project" → pick a region → copy the connection string it gives you (format:
+`postgresql://user:pass@host/db?sslmode=require`). Free tier is enough to
+run everything in this doc.
+
+Prefer the CLI? `neonctl` (via `npx neonctl`) has a `projects create`
+command (`npx neonctl projects create --name kindred --api-key
+$NEON_API_KEY`) — needs a Neon API key from the console first.
+
+### 2. Build the schema — Alembic, once
+
+Alembic (`backend/`) is the **only** schema owner, on both paths.
+`backend-workers` never creates or alters a table.
+
+```bash
+cd backend
+KINDRED_DATABASE_URL="<neon-connection-string>" \
+KINDRED_OBJECT_STORE_ENDPOINT=postgres \
+KINDRED_FACILITATOR_SIGNING_KEY_HEX="$(python3 -c 'import secrets;print(secrets.token_hex(32))')" \
+uv run alembic upgrade head
+```
+
+Save the `KINDRED_FACILITATOR_SIGNING_KEY_HEX` value you generated — the
+same 64-hex value has to be set on whichever backend(s) you deploy, so a
+signature minted by one verifies under the other. `alembic upgrade head` is
+idempotent: re-running it against a DB that's already current (`alembic
+current` reports the same revision as `alembic heads`) is a safe no-op, so
+this is also how you apply a future schema change to an existing Neon DB.
+
+### 3. Configure `backend-workers` secrets and deploy
+
+```bash
+cd backend-workers
+npx wrangler secret put DATABASE_URL                  # same Neon connection string as step 2
+npx wrangler secret put FACILITATOR_SIGNING_KEY_HEX   # same value generated in step 2
+npx wrangler deploy
+```
+
+`backend-workers/` is lexical-only retrieval — there is no
+`EMBEDDING_PROVIDER` or `OPENAI_API_KEY` var/secret to set here; it doesn't
+read either. Cosine-embedding retrieval is an opt-in feature on the Python
+backend only (`KINDRED_EMBEDDING_PROVIDER=openai` on `kindred-backend`, see
+the Path A env-var table above) — it was never wired up on the Workers side.
+The three `RATE_LIMIT_*_PER_*` vars need no secret — they're plain `[vars]`
+in `backend-workers/wrangler.toml`.
+
+### 4. Deploy the web UI via OpenNext
+
+```bash
+cd web
+npm run cf:build      # opennextjs-cloudflare build — produces .open-next/
+npm run cf:deploy     # opennextjs-cloudflare deploy
+```
+
+Before deploying, point `web/wrangler.toml`'s `[vars] KINDRED_BACKEND_URL` at
+whichever backend you want the UI to call — the Workers backend's
+`*.workers.dev` URL, or the FastAPI URL from Path A. Either works; same DB
+either way. The existing `next start` path (`npm run build && npm start`,
+what Path A's Railway `kindred-web` service runs) is untouched by any of
+this — OpenNext is an additional build target, not a replacement.
+
+### Verifying both backends actually share the DB
+
+```bash
+cd contract-tests
+BACKENDS=<fastapi-url>,<workers-url> WORKERS_BASE_URL=<workers-url> npx vitest run
+```
+
+This runs the full HTTP contract against both URLs, plus an explicit
+cross-backend interop suite (publish through one, read through the other;
+bless through one, see the tier flip through the other; `/ask` through one
+retrieves what was published through the other) — the concrete proof that
+this is one database, not two backends that merely behave alike. See
+[`../contract-tests/README.md`](../contract-tests/README.md).
+
+---
+
+## Known operational caveats
+
+Two things worth knowing before either deploy path is load-bearing:
+
+1. **Neon free-tier autosuspend.** Neon suspends compute after a period of
+   inactivity on the free tier. The first request after a suspend (a slow
+   `/healthz`, or the first `kin ask` after a quiet period) pays a cold-start
+   while Neon resumes compute before the query runs — this is expected
+   behavior, not a bug, and disappears once the DB has been hit once. If
+   consistent low latency matters more than free-tier cost, Neon's paid
+   tiers disable autosuspend.
+2. **Every business rule is written twice.** `backend-workers/` hand-ports
+   each rule in `backend/src/kindred/facilitator/` and `services/` into its
+   own TypeScript module — there is no shared library between the two
+   languages, so a fix applied to one backend and not the other is a silent
+   drift bug, not a compile error. `contract-tests/` is what makes running
+   two implementations safe: it is the drift guard, not optional tooling. A
+   PR that changes business logic in either backend should add or update a
+   contract-test assertion in the same PR — see
+   [`../contract-tests/README.md`](../contract-tests/README.md) and
+   [`../backend-workers/README.md`](../backend-workers/README.md).

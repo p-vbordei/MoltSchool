@@ -1,0 +1,15 @@
+# Root-level guard — coverage is per-package (backend/.gitignore,
+# web/.gitignore, backend-workers/.gitignore, etc.) but there was no root
+# .gitignore, so any of these were committable if created at the repo root.
+.env
+.env.local
+.env.*.local
+.dev.vars
+node_modules/
+.open-next/
+.wrangler/
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+*.log

@@ -1,0 +1,27 @@
+name: backend-workers-ci
+on:
+  push:
+    branches: [main]
+    paths: ["backend-workers/**", ".github/workflows/backend-workers-ci.yml"]
+  pull_request:
+    paths: ["backend-workers/**", ".github/workflows/backend-workers-ci.yml"]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: backend-workers/package-lock.json
+      - name: Install deps
+        working-directory: backend-workers
+        run: npm ci
+      - name: Unit + route tests (Miniflare, fully offline)
+        working-directory: backend-workers
+        run: npx vitest run
+      - name: Typecheck
+        working-directory: backend-workers
+        run: npx tsc --noEmit

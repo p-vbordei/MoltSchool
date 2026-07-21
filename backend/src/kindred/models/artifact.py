@@ -36,6 +36,11 @@ class Artifact(Base, TimestampMixin):
         ForeignKey("artifacts.id"), nullable=True
     )
     embedding: Mapped[list[float] | None] = mapped_column(JSON, nullable=True)
+    # content_id of the raw body in the object store (== compute_content_id(body),
+    # the key `upload_artifact` calls `store.put` with). Nullable for rows that
+    # predate this column. Lets retrieval re-fetch body text for lexical scoring
+    # without re-deriving it from anything else on this row.
+    body_content_id: Mapped[str | None] = mapped_column(String(80), nullable=True)
 
 
 class Blessing(Base, TimestampMixin):

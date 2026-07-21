@@ -7,20 +7,25 @@ import httpx
 import respx
 from typer.testing import CliRunner
 
+from kindred_client import crypto
 from kindred_client.cli import app
 from kindred_client.config import Config, save_config
+from kindred_client.keystore import store_keypair
 
 BACKEND = "http://test.local"
 runner = CliRunner()
 
 
-def _seed_config() -> None:
-    save_config(Config(backend_url=BACKEND))
+def _seed_config() -> bytes:
+    ag_sk, ag_pk = crypto.generate_keypair()
+    store_keypair("agent-xyz", ag_sk, ag_pk)
+    save_config(Config(backend_url=BACKEND, active_agent_id="agent-xyz"))
+    return ag_pk
 
 
 @respx.mock
 def test_save_picks_latest_unconsumed_history_and_reports(fake_home):
-    _seed_config()
+    ag_pk = _seed_config()
     hist = fake_home / ".kin" / "history"
     hist.mkdir(parents=True)
     (hist / "20260423T101500Z.json").write_text(json.dumps({
@@ -34,7 +39,9 @@ def test_save_picks_latest_unconsumed_history_and_reports(fake_home):
     r = runner.invoke(app, ["save", "this"])
     assert r.exit_code == 0, r.output
     assert route.called
-    body = json.loads(route.calls[0].request.content)
+    req = route.calls[0].request
+    assert req.headers["x-agent-pubkey"] == crypto.pubkey_to_str(ag_pk)
+    body = json.loads(req.content)
     assert body["audit_id"] == "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
     assert body["result"] == "success"
     assert body["notes"] == "12 passed"
@@ -72,3 +79,20 @@ def test_save_entry_without_audit_id_consumed_silently(fake_home):
     # Entry still renamed to consumed (so it's not picked up again).
     entries = list(hist.iterdir())
     assert any(p.name.endswith(".consumed") for p in entries)
+
+
+def test_save_no_agent_errors(fake_home):
+    # No config / agent seeded — report_outcome now requires the agent
+    # identity to sign the request header, so a real history entry with an
+    # audit_id must fail loudly, not silently post an unauthenticated request.
+    save_config(Config(backend_url=BACKEND))
+    hist = fake_home / ".kin" / "history"
+    hist.mkdir(parents=True)
+    (hist / "20260423T130000Z.json").write_text(json.dumps({
+        "tool": "Bash", "exit_code": "0", "timestamp": "20260423T130000Z",
+        "output_snippet": "12 passed",
+        "audit_id": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+    }))
+    r = runner.invoke(app, ["save", "this"])
+    assert r.exit_code == 2
+    assert "no active agent" in r.output

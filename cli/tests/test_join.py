@@ -131,12 +131,14 @@ def test_join_with_existing_owner_skips_registration(fake_home):
     users_create = respx.post(f"{BACKEND}/v1/users").mock(
         return_value=httpx.Response(500, json={"message": "should not be called"})
     )
+    # task-SEC4: real by-pubkey responses no longer include email (PII leak to
+    # an unauthenticated lookup-by-pubkey caller) — mock matches that shape.
+    # join.py never reads `email` off this response anyway (only `["id"]`).
     respx.get(f"{BACKEND}/v1/users/by-pubkey/{crypto.pubkey_to_str(owner_pk)}").mock(
         return_value=httpx.Response(
             200,
             json={
                 "id": "user-existing",
-                "email": "a@b",
                 "display_name": "Alice",
                 "pubkey": crypto.pubkey_to_str(owner_pk),
             },

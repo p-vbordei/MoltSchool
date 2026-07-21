@@ -5,8 +5,10 @@ import httpx
 import respx
 from typer.testing import CliRunner
 
+from kindred_client import crypto
 from kindred_client.cli import app
 from kindred_client.config import Config, KindredEntry, save_config
+from kindred_client.keystore import store_keypair
 
 BACKEND = "http://test.local"
 runner = CliRunner()
@@ -21,6 +23,11 @@ def test_status_empty(fake_home):
 
 @respx.mock
 def test_status_renders_table(fake_home):
+    # task-SEC3: `kin status` now sends X-Agent-Pubkey on the artifacts list
+    # call (private kindreds require it) — needs a real stored keypair for
+    # the active agent, not just an id, or list_artifacts has nothing to load.
+    ag_sk, ag_pk = crypto.generate_keypair()
+    store_keypair("a", ag_sk, ag_pk)
     save_config(
         Config(
             backend_url=BACKEND,
@@ -40,7 +47,7 @@ def test_status_renders_table(fake_home):
             },
         )
     )
-    respx.get(f"{BACKEND}/v1/kindreds/heist/artifacts").mock(
+    heist_artifacts = respx.get(f"{BACKEND}/v1/kindreds/heist/artifacts").mock(
         return_value=httpx.Response(
             200,
             json=[
@@ -71,6 +78,7 @@ def test_status_renders_table(fake_home):
     assert "Heist Crew" in result.stdout
     assert "other" in result.stdout
     assert "Other" in result.stdout
+    assert heist_artifacts.calls[0].request.headers["x-agent-pubkey"] == crypto.pubkey_to_str(ag_pk)
 
 
 @respx.mock

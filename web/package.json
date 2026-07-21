@@ -27,9 +27,17 @@
     "next-auth": "^5.0.0-beta.30",
     "react": "^19.0.0-rc-66855b96-20241106",
     "react-dom": "^19.0.0-rc-66855b96-20241106",
-    "sanitize-html": "^2.17.3",
+    "sanitize-html": "^2.17.4",
     "tailwind-merge": "^2.5.5",
     "zod": "^3.23.8"
+  },
+  "overrides": {
+    "brace-expansion@<2": "^1.1.16",
+    "brace-expansion@>=3": "^5.0.7",
+    "form-data": "^4.0.6",
+    "js-yaml": "^4.3.0",
+    "vite": "^8.0.16",
+    "postcss": "^8.5.10"
   },
   "devDependencies": {
     "@opennextjs/cloudflare": "^1.20.1",
@@ -45,7 +53,7 @@
     "eslint-config-next": "^15.0.3",
     "fake-indexeddb": "^6.2.5",
     "jsdom": "^25.0.1",
-    "postcss": "^8.4.49",
+    "postcss": "^8.5.10",
     "tailwindcss": "^3.4.16",
     "typescript": "^5.7.2",
     "vitest": "^4.1.4"

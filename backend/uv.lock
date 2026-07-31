@@ -580,7 +580,7 @@ requires-dist = [
     { name = "minio", specifier = ">=7.2" },
     { name = "openai", specifier = ">=1.50" },
     { name = "pydantic", specifier = ">=2.9" },
-    { name = "pydantic-settings", specifier = ">=2.5" },
+    { name = "pydantic-settings", specifier = ">=2.14.2" },
     { name = "pynacl", specifier = ">=1.5" },
     { name = "python-multipart", specifier = ">=0.0.12" },
     { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.0" },

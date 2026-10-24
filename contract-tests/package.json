@@ -6,12 +6,13 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@neondatabase/serverless": "^0.10.0",
-    "@noble/ed25519": "^3.1.0",
-    "@noble/hashes": "^2.2.0"
+    "@neondatabase/serverless": "^1.2.0",
+    "@noble/ed25519": "^3.2.0",
+    "@noble/hashes": "^2.4.0",
+    "@types/node": "^26.6.5"
   },
   "devDependencies": {
-    "typescript": "^5.7.2",
-    "vitest": "^3.2.7"
+    "typescript": "^7.0.2",
+    "vitest": "^5.0.5"
   }
 }

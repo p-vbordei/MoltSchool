@@ -4,12 +4,12 @@ version = "0.1.0"
 description = "Kindred CLI (kin)"
 requires-python = ">=3.12"
 dependencies = [
-    "typer>=0.12",
-    "httpx>=0.27",
-    "pynacl>=1.5",
-    "platformdirs>=4.3",
-    "tomli-w>=1.1",
-    "rich>=13.8",
+    "typer>=0.27",
+    "httpx>=0.28",
+    "pynacl>=1.6",
+    "platformdirs>=4.13",
+    "tomli-w>=1.2",
+    "rich>=15.0",
 ]
 
 [project.scripts]
@@ -17,19 +17,19 @@ kin = "kindred_client.cli:app"
 
 [dependency-groups]
 dev = [
-    "pytest>=8.3",
-    "pytest-asyncio>=0.24",
-    "respx>=0.21",
+    "pytest>=9.1",
+    "pytest-asyncio>=1.4",
+    "respx>=0.23",
     "ruff>=0.7",
 ]
 # e2e pulls in the backend via a path install so the CLI test can mount the
 # FastAPI app through httpx's ASGITransport without hitting a real network.
 e2e = [
     "kindred-backend",
-    "aiosqlite>=0.20",
-    "fastapi>=0.115",
-    "sqlalchemy[asyncio]>=2.0",
-    "pydantic-settings>=2.5",
+    "aiosqlite>=0.22",
+    "fastapi>=0.162",
+    "sqlalchemy[asyncio]>=2.1",
+    "pydantic-settings>=2.16",
 ]
 
 [tool.uv.sources]
